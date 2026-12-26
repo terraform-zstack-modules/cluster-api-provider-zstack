@@ -1,0 +1,19 @@
+{
+  "kind": "workload",
+  "tenant": "tenant-a",
+  "namespace": "team-a",
+  "name": "demo",
+  "project": "project-a",
+  "clusterUID": "cluster-uid",
+  "principal": "system:serviceaccount:ops-system:access-demo-operator-a",
+  "principalUID": "account-uid",
+  "managementUID": "management-system-uid",
+  "infrastructureUID": "infrastructure-uid",
+  "kcpUID": "kcp-uid",
+  "secretUID": "kcp-kubeconfig-uid",
+  "connectionID": "conn-cloud-01",
+  "server": "https://10.20.0.10:6443",
+  "caSHA256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "systemUID": "workload-system-uid",
+  "validUntil": "2000-01-01T00:00:00Z"
+}

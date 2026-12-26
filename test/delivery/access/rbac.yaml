@@ -1,0 +1,73 @@
+# Synthetic sample. Replace all names together in a trusted administrator context.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  namespace: ops-system
+  name: access-demo-operator-a
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: capz-access-identity
+rules:
+- apiGroups: [""]
+  resources: ["namespaces"]
+  resourceNames: ["kube-system"]
+  verbs: ["get"]
+- apiGroups: ["authentication.k8s.io"]
+  resources: ["selfsubjectreviews"]
+  verbs: ["create"]
+- apiGroups: ["authorization.k8s.io"]
+  resources: ["selfsubjectaccessreviews"]
+  verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: capz-access-demo-operator-a
+subjects:
+- kind: ServiceAccount
+  name: access-demo-operator-a
+  namespace: ops-system
+roleRef:
+  kind: ClusterRole
+  name: capz-access-identity
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  namespace: team-a
+  name: access-demo
+rules:
+- apiGroups: ["cluster.x-k8s.io"]
+  resources: ["clusters"]
+  resourceNames: ["demo"]
+  verbs: ["get"]
+- apiGroups: ["infrastructure.cluster.x-k8s.io"]
+  resources: ["zstackclusters"]
+  resourceNames: ["demo"]
+  verbs: ["get"]
+- apiGroups: ["controlplane.cluster.x-k8s.io"]
+  resources: ["kubeadmcontrolplanes"]
+  resourceNames: ["demo-cp"]
+  verbs: ["get"]
+- apiGroups: [""]
+  resources: ["secrets"]
+  resourceNames: ["demo-kubeconfig"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  namespace: team-a
+  name: access-demo-operator-a
+subjects:
+- kind: ServiceAccount
+  namespace: ops-system
+  name: access-demo-operator-a
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: access-demo

@@ -1,0 +1,8 @@
+{
+  "kind": "workload",
+  "tenant": "tenant-a",
+  "namespace": "team-a",
+  "name": "demo",
+  "project": "project-a",
+  "clusterUID": "cluster-uid"
+}
