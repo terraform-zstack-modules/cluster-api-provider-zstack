@@ -217,3 +217,57 @@ func TestReadbackRequiresProtectedOwner(t *testing.T) {
 		})
 	}
 }
+
+func TestReservedAddressCreate(t *testing.T) {
+	for _, tc := range []struct {
+		ip   string
+		want c.Outcome
+	}{{hostIP, c.Completed}, {"10.20.0.11", c.Unknown}} {
+		h := endpointFixture(t)
+		h.observedIP = tc.ip
+		err := h.dispatch(t, func(ctx context.Context, s c.Compute) {
+			if s.CreateVM(ctx, h.req).Outcome() != tc.want {
+				t.Error("unverified static IP result")
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = h.dispatch(t, func(ctx context.Context, s c.Compute) {
+			if s.QueryTask(ctx, h.req.Operation, taskID).Outcome() != tc.want {
+				t.Error("incorrect recovered address")
+			}
+		})
+		if err != nil || h.writes.Load() != 1 || h.probes.Load() != 1 {
+			t.Error("expected one availability check and atomic create")
+		}
+	}
+}
+
+func TestStaticIPRequiresFreshAuthorization(t *testing.T) {
+	for label, mutate := range map[string]func(*networkFixture){
+		"changed":        func(h *networkFixture) { h.changed = true },
+		"foreignVM":      func(h *networkFixture) { h.req.Operation.Binding.VMUUID = otherID },
+		"foreignProject": func(h *networkFixture) { h.reservation.Key.Scope.Project = "unrelated" },
+		"wrongAddress":   func(h *networkFixture) { h.req.FixedIP = "10.20.0.12" },
+		"denied":         func(h *networkFixture) { h.reservation.StaticIPAllowed = false },
+		"missingIP":      func(h *networkFixture) { h.req.FixedIP = "" },
+		"pending":        func(h *networkFixture) { h.reservation.FirstCreate = c.Operation{} },
+		"occupied":       func(h *networkFixture) { h.availability = `{"available":false}` },
+		"timeout":        func(h *networkFixture) { h.timeout = true },
+	} {
+		t.Run(label, func(t *testing.T) {
+			h := endpointFixture(t)
+			mutate(h)
+			err := h.dispatch(t, func(ctx context.Context, s c.Compute) {
+				r := s.CreateVM(ctx, h.req)
+				if r.Outcome() == c.Completed || r.Outcome() == c.Accepted {
+					t.Error("unsafe VM submission")
+				}
+			})
+			if err != nil || h.writes.Load() != 0 {
+				t.Error("unapproved static address")
+			}
+		})
+	}
+}
