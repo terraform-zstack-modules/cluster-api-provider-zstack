@@ -20,6 +20,8 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o capz-cni ./templates
 | cni-plugins | quay.io/calico/third-party-cni-plugins |
 | ebpf-bootstrap、calico-node | quay.io/calico/node |
 
+渲染时将 calico-kube-controllers 就绪探针的单次超时设为 10 秒，与存活探针一致。虚拟机内启动健康检查进程可能超过默认的 1 秒。保留两种检查的原命令、间隔和成功判据。若持续超时，检查节点负载、控制器日志和 API 连通性，不能凭容器处于 Running 判断就绪。安装器不会覆盖先前已创建的不同声明。
+
 ## 目标权限与执行
 
 以下命令在离线发布目录运行。TARGET 和 RUNTIME_LOCK 分别指向审核后的目标文件与节点清单，CA 指向独立登记的业务 CA。输出的 List 供审核和授权准备，**不要整份 apply**。

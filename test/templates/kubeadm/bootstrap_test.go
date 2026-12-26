@@ -178,6 +178,9 @@ func checkConfig(t *testing.T, text, role, id, ticket string) {
 		!strings.Contains(text, "podSubnet: 10.32.0.0/16") || !strings.Contains(text, "serviceSubnet: 10.96.0.0/16") {
 		t.Fatal("missing control plane networking")
 	}
+	if role == "init" && !strings.Contains(text, "kubernetesAPICall: 5m0s") {
+		t.Fatal("missing API retry window for initial admin RBAC bootstrap")
+	}
 	for _, required := range []string{"apiVersion: " + kubeadmAPI, "kind: " + want, apiEndpoint, "name: node-" + id,
 		"name: provider-id", "value: zstack://cloud/" + id, "criSocket: unix:///run/containerd/containerd.sock",
 		"imagePullPolicy: IfNotPresent"} {

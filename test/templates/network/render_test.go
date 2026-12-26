@@ -67,6 +67,15 @@ func TestOfflineImagesAndProbes(t *testing.T) {
 				if name == "calico-node" {
 					checkVXLAN(t, container, target)
 				}
+				if name == "calico-kube-controllers" {
+					for _, check := range []string{"readiness", "liveness"} {
+						probe := container[check+"Probe"].(map[string]any)
+						g.Expect(probe["timeoutSeconds"]).To(Equal(int64(10)))
+						cmd, _, err := unstructured.NestedStringSlice(probe, "exec", "command")
+						g.Expect(err).NotTo(HaveOccurred())
+						g.Expect(cmd).To(Equal([]string{"/usr/bin/calico", "health", "--port=9440", "--type=" + check}))
+					}
+				}
 			}
 		}
 	}

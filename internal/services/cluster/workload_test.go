@@ -153,6 +153,35 @@ func TestReadinessProgress(t *testing.T) {
 	f.observe(t, "")
 }
 
+func TestCloudInitializationWithoutAddress(t *testing.T) {
+	f := sampleRound(t)
+	n := &f.snapshot.Nodes[1]
+	n.Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeHostName, Address: n.Name}}
+	n.Spec.Taints = []corev1.Taint{{Key: cloudTaint, Effect: corev1.TaintEffectNoSchedule}}
+	f.target.Members[1].PinnedUID = ""
+	report := f.observe(t, "CloudInitializationPending")
+	m := report.Members[1]
+	if m.NodeRefVerified || m.WorkerEligible || m.NodeUID != "" || m.NodeName != "" {
+		t.Fatal("diagnostic must not establish identity")
+	}
+	var identityBlocked, schedulingBlocked bool
+	for _, b := range report.Blockers {
+		if b.Reason == "NodeAddressMismatch" && b.Stage == "Identity" && b.Object == m.MachineName {
+			identityBlocked = true
+		}
+		if b.Reason == "CloudInitializationPending" && b.Stage == "Scheduling" && b.Object == n.Name {
+			schedulingBlocked = true
+		}
+	}
+	if !identityBlocked || !schedulingBlocked {
+		t.Fatal("missing independent identity or scheduling diagnostic")
+	}
+	n.Spec.Taints = nil
+	if got := f.observe(t, "NodeAddressMismatch"); len(got.Blockers) != 1 {
+		t.Fatal("inferred a cloud taint from a missing address")
+	}
+}
+
 func TestIdentityAndSchedulingFailures(t *testing.T) {
 	for reason, mutate := range map[string]func(*round){
 		"NodeRefMissing":      func(f *round) { f.target.Members[1].Machine.Status.NodeRef.Name = "" },
