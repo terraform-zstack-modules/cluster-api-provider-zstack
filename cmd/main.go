@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	kcpv1 "sigs.k8s.io/cluster-api/api/controlplane/kubeadm/v1beta2"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
@@ -41,6 +42,7 @@ import (
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/registration"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/cluster"
 	infradmission "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/webhook"
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/workload"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -52,6 +54,7 @@ var (
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(clusterv1.AddToScheme(scheme))
+	utilruntime.Must(kcpv1.AddToScheme(scheme))
 
 	utilruntime.Must(infrastructurev1alpha1.AddToScheme(scheme))
 	// +kubebuilder:scaffold:scheme
@@ -209,7 +212,9 @@ func main() {
 		setupLog.Error(err, "Failed to create controller", "controller", "zstackcluster")
 		os.Exit(1)
 	}
+	nodes := workload.Reader{Management: mgr.GetAPIReader(), Authorize: store.AuthorizeWorkload}
 	if err := (&controller.ZStackMachineReconciler{
+		Nodes:        nodes.Nodes,
 		APIReader:    mgr.GetAPIReader(),
 		Authorize:    store.Authorize,
 		CheckMachine: store.CheckMachine,

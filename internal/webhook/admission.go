@@ -84,6 +84,9 @@ func (g guard) Handle(_ context.Context, req admission.Request) admission.Respon
 	if !validBinding(old.Metadata.Annotations, next.Metadata.Annotations, writer && clusterResource, infrav1.ClusterBindingAnnotation) {
 		return admission.Denied("cluster binding is controller-owned and immutable")
 	}
+	if !validBinding(old.Metadata.Annotations, next.Metadata.Annotations, writer && machine, infrav1.NodeUIDAnnotation) {
+		return admission.Denied("node UID is controller-owned and immutable")
+	}
 	if !validMachineFence(old.Metadata, next.Metadata, writer && machine) {
 		return admission.Denied("machine finalizer and create journal are controller-owned")
 	}
@@ -192,5 +195,6 @@ func validApply(annotations map[string]string, resource string) bool {
 	_, clusterBinding := obj.Metadata.Annotations[infrav1.ClusterBindingAnnotation]
 	cluster, ok := spec.(*infrav1.ZStackClusterSpec)
 	_, journal := obj.Metadata.Annotations[infrav1.CreateJournalAnnotation]
-	return !journal && !slices.Contains(obj.Metadata.Finalizers, infrav1.MachineFinalizer) && !nested && !binding && !clusterBinding && len(obj.Metadata.ManagedFields) == 0 && (!ok || cluster.ControlPlaneEndpoint == nil)
+	_, nodeUID := obj.Metadata.Annotations[infrav1.NodeUIDAnnotation]
+	return !nodeUID && !journal && !slices.Contains(obj.Metadata.Finalizers, infrav1.MachineFinalizer) && !nested && !binding && !clusterBinding && len(obj.Metadata.ManagedFields) == 0 && (!ok || cluster.ControlPlaneEndpoint == nil)
 }
