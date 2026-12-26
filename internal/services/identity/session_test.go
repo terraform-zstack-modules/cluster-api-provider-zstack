@@ -254,3 +254,40 @@ func TestDirectRebindingDoesNotChangeSession(t *testing.T) {
 		t.Fatal("endpoint switched under stable connection ID")
 	}
 }
+
+func TestCloseDuringDispatch(t *testing.T) {
+	h := setup(t, contracts.Cloud)
+	started, finish := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- h.pool.WithSession(t.Context(), h.req, func(context.Context, contracts.Compute) {
+			close(started)
+			<-finish
+		})
+	}()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if h.pool.Close(ctx) != ErrRevocationPending || h.logins[0].revocations != 0 {
+		t.Error("closed an active session")
+	}
+	close(finish)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	h.logins[0].blockRevocation = true
+	if h.pool.Close(t.Context()) != ErrRevocationPending || h.run(t.Context()) != ErrAccessDenied {
+		t.Fatal("reused quarantined session")
+	}
+	h.logins[0].blockRevocation = false
+	if h.pool.Close(t.Context()) != nil {
+		t.Fatal("revocation retry failed")
+	}
+	if h.pool.Close(t.Context()) != nil || h.logins[0].revocations != 2 || len(h.logins) != 1 {
+		t.Fatal("non-idempotent close")
+	}
+}
