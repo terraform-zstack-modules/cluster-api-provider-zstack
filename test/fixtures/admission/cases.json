@@ -1,0 +1,42 @@
+{
+  "base": "cloud.json",
+  "expectedVMCreateCallsDuringPreflight": 0,
+  "preflight": [
+    {"id":"valid", "set":{}, "result":"Accept"},
+    {"id":"adjacent", "set":{"network.serviceCIDR":"10.33.0.0/16"}, "result":"Accept"},
+    {"id":"nested", "set":{"network.serviceCIDR":"10.32.128.0/17"}, "result":"CIDROverlap", "field":"network.serviceCIDR"},
+    {"id":"same", "set":{"network.serviceCIDR":"10.32.0.0/16"}, "result":"CIDROverlap", "field":"network.serviceCIDR"},
+    {"id":"pod-node", "set":{"network.podCIDR":"10.20.0.0/16"}, "result":"CIDROverlap", "field":"network.podCIDR"},
+    {"id":"service-node", "set":{"network.serviceCIDR":"10.20.0.0/16"}, "result":"CIDROverlap", "field":"network.serviceCIDR"},
+    {"id":"management", "set":{"network.podCIDR":"10.10.0.0/16"}, "result":"CIDROverlap", "field":"network.podCIDR"},
+    {"id":"malformed", "set":{"network.podCIDR":"10.32.0.0/33"}, "result":"InvalidCIDR", "field":"network.podCIDR"},
+    {"id":"wrong-subnet", "set":{"endpoint.host":"10.21.0.10"}, "result":"EndpointOutsideNetwork", "field":"endpoint.host"},
+    {"id":"zero-control-plane", "set":{"controlPlane.replicas":0}, "result":"InvalidReplicaCount", "field":"controlPlane.replicas"},
+    {"id":"multiple-control-planes", "set":{"controlPlane.replicas":3}, "result":"UnsupportedTopology", "field":"controlPlane.replicas"},
+    {"id":"negative-workers", "set":{"workers.replicas":-1}, "result":"InvalidReplicaCount", "field":"workers.replicas"},
+    {"id":"zero-workers", "set":{"workers.replicas":0}, "result":"InvalidReplicaCount", "field":"workers.replicas"},
+    {"id":"one-worker", "set":{"workers.replicas":1}, "result":"Accept"},
+    {"id":"quota", "set":{"workers.replicas":5}, "result":"QuotaExceeded", "field":"workers.replicas"},
+    {"id":"empty-version", "set":{"kubernetesVersion":""}, "result":"Required", "field":"kubernetesVersion"},
+    {"id":"unknown-version", "set":{"kubernetesVersion":"v0.0.0"}, "result":"UnknownVersion", "field":"kubernetesVersion"},
+    {"id":"unsupported-cni", "set":{"network.cni":"cilium"}, "result":"UnsupportedCombination", "field":"network.cni"},
+    {"id":"unverified", "contextSet":{"catalog.verifiedInFixture":false}, "set":{}, "result":"UnverifiedCombination", "field":"nodeRelease"},
+    {"id":"missing-release", "set":{"nodeRelease":"absent"}, "result":"NoImageMapping", "field":"nodeRelease"}
+  ],
+  "resize": {
+    "initialWorkers": 2,
+    "cases": [
+      {"id":"scale-to-zero", "set":{"workers.replicas":0}, "result":"InvalidReplicaCount", "field":"workers.replicas", "expectedDesiredWorkers":2, "expectedDrainRequests":0},
+      {"id":"scale-to-one", "set":{"workers.replicas":1}, "result":"Accept", "expectedDesiredWorkers":1}
+    ]
+  },
+  "submission": {
+    "initial": {"uid":"uid-demo-1", "owner":"operator-a", "controlPlane":1, "workers":2},
+    "expectedAfterEach": {"uid":"uid-demo-1", "owner":"operator-a", "controlPlane":1, "workers":2, "additionalClusters":0, "vmCreateCalls":0},
+    "cases": [
+      {"principal":"operator-a", "set":{}, "result":"Reuse"},
+      {"principal":"operator-b", "set":{}, "result":"NameConflict", "field":"name"},
+      {"principal":"operator-b", "set":{"workers.replicas":3}, "result":"NameConflict", "field":"name"}
+    ]
+  }
+}

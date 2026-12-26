@@ -1,0 +1,26 @@
+{
+  "architecture": "x86_64",
+  "firmware": "BIOS",
+  "disk": "VirtIO",
+  "nic": "VirtIO",
+  "selected": null,
+  "candidates": [
+    {
+      "os": "Ubuntu 24.04 LTS",
+      "source": "https://cloud-images.ubuntu.com/releases/noble/release/",
+      "kernelSeries": "6.8 GA",
+      "priority": 1
+    },
+    {
+      "os": "Rocky Linux 9",
+      "source": "https://download.rockylinux.org/pub/rocky/9/images/x86_64/",
+      "kernelSeries": "5.14",
+      "priority": 2
+    }
+  ],
+  "blockedBy": [
+    "BootEvidenceMissing",
+    "DependencyLockMissing",
+    "NetworkModeUnverified"
+  ]
+}

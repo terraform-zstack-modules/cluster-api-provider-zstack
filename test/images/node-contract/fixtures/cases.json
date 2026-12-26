@@ -1,0 +1,183 @@
+[
+  {
+    "patch": [],
+    "expected": {
+      "state": "simulated-ready",
+      "reason": "SyntheticMatch",
+      "field": ""
+    }
+  },
+  {
+    "patch": [
+      {
+        "op": "remove",
+        "path": "/buildInput/dependencies/kubeadm"
+      }
+    ],
+    "expected": {
+      "state": "blocked",
+      "reason": "DependencyMissing",
+      "field": "/buildInput/dependencies/kubeadm"
+    }
+  },
+  {
+    "patch": [
+      {
+        "op": "replace",
+        "path": "/buildInput/os",
+        "value": "Rocky Linux 9"
+      }
+    ],
+    "expected": {
+      "state": "blocked",
+      "reason": "CombinationUnverified",
+      "field": "/buildInput/os"
+    }
+  },
+  {
+    "patch": [
+      {
+        "op": "replace",
+        "path": "/buildOutput/lockDigest",
+        "value": "sha256:7777777777777777777777777777777777777777777777777777777777777777"
+      }
+    ],
+    "expected": {
+      "state": "blocked",
+      "reason": "LockMismatch",
+      "field": "/buildOutput/lockDigest"
+    }
+  },
+  {
+    "patch": [
+      {
+        "op": "replace",
+        "path": "/roles/join/version",
+        "value": "worker-only"
+      }
+    ],
+    "expected": {
+      "state": "blocked",
+      "reason": "RoleImageMismatch",
+      "field": "/roles/join/version"
+    }
+  },
+  {
+    "patch": [
+      {
+        "op": "replace",
+        "path": "/roles/init/fileDigest",
+        "value": "sha256:8888888888888888888888888888888888888888888888888888888888888888"
+      }
+    ],
+    "expected": {
+      "state": "blocked",
+      "reason": "RoleDigestMismatch",
+      "field": "/roles/init/fileDigest"
+    }
+  },
+  {
+    "patch": [
+      {
+        "op": "remove",
+        "path": "/platformImport"
+      }
+    ],
+    "expected": {
+      "state": "built",
+      "reason": "ImportPending",
+      "field": "/platformImport"
+    }
+  },
+  {
+    "patch": [
+      {
+        "op": "replace",
+        "path": "/platformImport/sourceDigest",
+        "value": "sha256:9999999999999999999999999999999999999999999999999999999999999999"
+      }
+    ],
+    "expected": {
+      "state": "blocked",
+      "reason": "ArtifactDigestMismatch",
+      "field": "/platformImport/sourceDigest"
+    }
+  },
+  {
+    "patch": [
+      {
+        "op": "replace",
+        "path": "/platformImport/project",
+        "value": "project-b"
+      }
+    ],
+    "expected": {
+      "state": "blocked",
+      "reason": "ProjectMismatch",
+      "field": "/platformImport/project"
+    }
+  },
+  {
+    "patch": [
+      {
+        "op": "replace",
+        "path": "/platformImport/visible",
+        "value": false
+      }
+    ],
+    "expected": {
+      "state": "blocked",
+      "reason": "ImageNotVisible",
+      "field": "/platformImport/visible"
+    }
+  },
+  {
+    "lookupChanges": {
+      "credentialVersion": "rev-2",
+      "revocationConfirmed": true
+    },
+    "patch": [],
+    "expected": {
+      "state": "simulated-ready",
+      "reason": "SyntheticMatch",
+      "field": ""
+    }
+  },
+  {
+    "lookupChanges": {
+      "connectionID": "conn-cloud-02"
+    },
+    "patch": [],
+    "expected": {
+      "state": "blocked",
+      "reason": "ConnectionIDMismatch",
+      "field": "/platformImport/connectionID"
+    }
+  },
+  {
+    "patch": [
+      {
+        "op": "remove",
+        "path": "/platformImport/connectionID"
+      }
+    ],
+    "expected": {
+      "state": "blocked",
+      "reason": "ConnectionIDMissing",
+      "field": "/platformImport/connectionID"
+    }
+  },
+  {
+    "patch": [
+      {
+        "op": "remove",
+        "path": "/buildInput/dependencies/kubeadm/source"
+      }
+    ],
+    "expected": {
+      "state": "blocked",
+      "reason": "DependencySourceMissing",
+      "field": "/buildInput/dependencies/kubeadm/source"
+    }
+  }
+]
