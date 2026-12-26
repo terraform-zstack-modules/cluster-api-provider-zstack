@@ -46,16 +46,6 @@ patches:
 
 - path: manager_webhook_patch.yaml
 - target:
-    kind: ClusterRole
-    name: manager-role
-  patch: |-
-    - op: add
-      path: /rules/-
-      value:
-        apiGroups: [infrastructure.cluster.x-k8s.io]
-        resources: [zstackclusters, zstackmachines, zstackclusters/status, zstackmachines/status]
-        verbs: [patch, update]
-- target:
     kind: ValidatingWebhookConfiguration
   patch: |-
     - op: add
