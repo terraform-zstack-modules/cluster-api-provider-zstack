@@ -1,6 +1,10 @@
 # 业务节点镜像交付契约
 
-**首轮优先核验 Ubuntu 24.04 LTS、containerd、Kubernetes 1.37 和 Calico 3.33。当前可进入制镜的组合为零。** Ubuntu 在 Calico 的发行版列表内，Rocky 9 保留为候补。两个候选均缺少锁定输入和 BIOS、VirtIO 启动记录。下文只涉及 kubeadm 业务节点，管理面 K3s 另行计量。
+**Ubuntu 24.04 LTS 已在隔离 KVM 环境通过离线制镜、初始化与加入验收。** 试制采用 x86_64、传统 BIOS、VirtIO、containerd 2.2.1、Kubernetes v1.37.4 和 Calico v3.33.0 物料。Rocky Linux 9 保留为未验证候补。下文只涉及 kubeadm 业务节点，管理面 K3s 另行计量。
+
+- 运行时验收核对了 9 个安装包和 11 个容器镜像，验证了 CRI 沙箱、非特权探针、错误映射拒绝及模板身份清理。
+- 两台 NoCloud 克隆由同一只读盘完成初始化、加入和重启。临时 API 核对了两台节点的身份，空引导、截断引导、过期凭据与加入中断均未生成额外节点。
+- 本轮未通过这些演练验证平台导入、真实 User Data 传递或跨节点 Pod 通信。目标平台启用条件见[镜像目录](node-catalog.md)。
 
 ## 候选和证据
 
@@ -16,7 +20,7 @@
 
 **证据版本。** 2026-12-26 核对的[官方系统要求](https://docs.tigera.io/calico/latest/getting-started/kubernetes/requirements)标明 Calico 3.33。该网址随发布滚动更新，复核本轮选型以本地 3.33 摘要为准。变更候选版本时另存对应摘要，保留历史依据。上游测试范围不能替代目标基盘、内核模块和网络模式实测。
 
-**选型与撤回。** 镜像负责人提供固定基盘、启动记录和 cloud-init 包清单，发布负责人核验目标补丁与全部依赖来源，网络负责人确认 Calico 模式及 MTU。三方证据齐备后仅选一个组合试制。缺件时记录缺失包及版本，待补齐同来源、同架构证据后复核。若 Ubuntu 无法通过，撤回后再独立评估 Rocky；Cilium 仅作备选，切换时重新验证。试制通过后还需以下逐级验收。
+**选型与撤回。** 镜像负责人提供固定基盘、启动记录和 cloud-init 包清单，发布负责人核验目标补丁与全部依赖来源，网络负责人确认 Calico 模式及 MTU。本轮仅试制 Ubuntu 组合，网络参数仍需在目标环境核验。缺件时记录缺失包及版本，待补齐同来源、同架构证据后复核。若 Ubuntu 无法通过，撤回后再独立评估 Rocky。Cilium 仅作备选，切换时重新验证。试制通过后还需以下逐级验收。
 
 ## 从构建到启用
 
@@ -34,6 +38,6 @@
 
 ## 样例走查
 
-[候选清单](../../test/images/node-contract/fixtures/candidates.json)记录真实决策状态。[合成制品](../../test/images/node-contract/fixtures/artifact.json)仅演示 Cloud 的 team-a/demo 在 project-a 下的交接，包版本、摘要、容量、验证结果和标识均为虚构。任何标有 synthetic 的记录均不得用于实际启用。
+[候选清单](../../test/images/node-contract/fixtures/candidates.json)保留试制前的筛选快照，当前进展见本文开头。[合成制品](../../test/images/node-contract/fixtures/artifact.json)仅演示 Cloud 的 team-a/demo 在 project-a 下的交接，包版本、摘要、容量、验证结果和标识均为虚构。任何标有 synthetic 的记录均不得用于实际启用。
 
 [判定表](../../test/images/node-contract/fixtures/cases.json)每行从原始合成制品重新开始，按 JSON Pointer 执行 `patch`，空数组表示制品不变。查找上下文默认取[连接夹具](../../test/fixtures/connection/policy.json)的 `profiles.cloud`。`lookupChanges` 只覆盖当次查找上下文，保留原目录和导入记录。轮转用例沿用 `cloud-rotate-same-project` 的成功复核前提。同名重登记用例只改变连接 ID，验证旧映射被拒绝。比较预期阶段、原因和字段。每个拒绝或等待结果对应零次建机请求。移除整个导入段后，构建与双角色信息仍应完整。正例只代表合成契约一致。
