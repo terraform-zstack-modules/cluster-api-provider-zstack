@@ -27,6 +27,10 @@ import (
 // Admission must restrict writes before this annotation can be trusted.
 const InstanceBindingAnnotation = "infrastructure.cluster.x-k8s.io/zstack-instance-binding"
 
+// NodeUIDAnnotation pins the first verified Node incarnation. CAPI v1beta2
+// carries only its name in Machine.status.nodeRef.
+const NodeUIDAnnotation = "infrastructure.cluster.x-k8s.io/zstack-node-uid"
+
 // MachineFinalizer and CreateJournalAnnotation fence the first platform write.
 // The journal contains no bootstrap data or credential material.
 const (

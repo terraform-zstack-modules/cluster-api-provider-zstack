@@ -19,9 +19,9 @@ package controller
 import (
 	"context"
 	"net/netip"
-
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -52,6 +52,7 @@ type ZStackMachineReconciler struct {
 	Authorize    identity.Authorize
 	Sessions     *identity.Pool
 	Resolve      network.Resolve
+	Nodes        func(context.Context, *clusterv1.Cluster, *infrav1.ZStackCluster) ([]corev1.Node, error)
 }
 
 // +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=zstackmachines,verbs=get;list;watch;patch
@@ -229,12 +230,17 @@ func (r *ZStackMachineReconciler) publishMachine(ctx context.Context, j *machine
 	}
 	if obj.Spec.ProviderID == "" {
 		patch := client.MergeFromWithOptions(obj.DeepCopy(), client.MergeFromWithOptimisticLock{})
-		obj.Spec.ProviderID = "zstack://" + string(j.target.Scope.Platform) + "/" + op.Binding.VMUUID
+		obj.Spec.ProviderID = identity.ProviderID(op.Binding)
 		if err := r.Patch(ctx, obj, patch); err != nil {
 			return retry, err
 		}
 	}
-	return ctrl.Result{RequeueAfter: 2 * time.Minute}, r.machineStatus(ctx, obj, "Provisioned", receipt, addresses, instance.Binding.VMUUID)
+	// CAPI needs initialization and providerID before it can set NodeRef.
+	// Commit both independently of workload API availability.
+	if err := r.machineStatus(ctx, obj, "Provisioned", receipt, addresses, instance.Binding.VMUUID); err != nil {
+		return retry, err
+	}
+	return r.reconcileNodeIdentity(ctx, j, obj, instance)
 }
 
 func internalAddresses(raw []string) clusterv1.MachineAddresses {
@@ -260,6 +266,8 @@ func (r *ZStackMachineReconciler) machineStatus(ctx context.Context, obj *infrav
 		obj.Status.VMUUID = uuid
 		obj.Status.Initialization.Provisioned = new(true)
 		cond.Status = metav1.ConditionTrue
+	} else if meta.FindStatusCondition(obj.Status.Conditions, NodeIdentityVerified) != nil {
+		meta.SetStatusCondition(&obj.Status.Conditions, identityCondition(obj, metav1.ConditionUnknown, "InstanceUnverified"))
 	}
 	meta.SetStatusCondition(&obj.Status.Conditions, cond)
 	if equality.Semantic.DeepEqual(before.Status, obj.Status) {

@@ -227,7 +227,7 @@ func (s BindingStore) load(ctx context.Context, t BindingTarget, readOnly bool) 
 	if vm.Status.VMUUID != "" && vm.Status.VMUUID != saved.VMUUID {
 		return nil, empty, ErrOwnerMismatch
 	}
-	if id := vm.Spec.ProviderID; id != "" && id != "zstack://"+string(t.Scope.Platform)+"/"+saved.VMUUID {
+	if id := vm.Spec.ProviderID; id != "" && id != ProviderID(saved.operation().Binding) {
 		return nil, empty, ErrOwnerMismatch
 	}
 	return vm, saved, nil

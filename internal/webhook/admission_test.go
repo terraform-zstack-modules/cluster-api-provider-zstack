@@ -214,6 +214,16 @@ func checkMachine(t *testing.T, user, controller, lookalike client.Client) {
 	obj.Spec.ProviderID = "zstack://cloud/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	forbidden(t, user.Update(ctx, obj))
 	g.Expect(controller.Update(ctx, obj)).To(Succeed())
+	obj.Annotations[infrav1.NodeUIDAnnotation] = "uid-a"
+	forbidden(t, user.Update(ctx, obj))
+	forbidden(t, lookalike.Update(ctx, obj))
+	g.Expect(controller.Update(ctx, obj)).To(Succeed())
+	replaced := obj.DeepCopy()
+	replaced.Annotations[infrav1.NodeUIDAnnotation] = "uid-b"
+	forbidden(t, controller.Update(ctx, replaced))
+	delete(replaced.Annotations, infrav1.NodeUIDAnnotation)
+	forbidden(t, user.Update(ctx, replaced))
+	forbidden(t, controller.Update(ctx, replaced))
 	obj.Status.VMUUID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	forbidden(t, user.Status().Update(ctx, obj))
 	g.Expect(controller.Status().Update(ctx, obj)).To(Succeed())
