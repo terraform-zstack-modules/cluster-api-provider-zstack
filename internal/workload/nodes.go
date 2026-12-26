@@ -136,6 +136,9 @@ func owned(obj client.Object, owner *clusterv1.Cluster) bool {
 }
 
 func (r Reader) credentials(ctx context.Context, owner *clusterv1.Cluster) ([]byte, error) {
+	return r.pinnedCredentials(ctx, owner, nil)
+}
+func (r Reader) pinnedCredentials(ctx context.Context, owner *clusterv1.Cluster, pin *AccessPin) ([]byte, error) {
 	ref := owner.Spec.ControlPlaneRef
 	if ref.APIGroup != kcpv1.GroupVersion.Group || ref.Kind != kcpKind || ref.Name == "" {
 		return nil, ErrUnavailable
@@ -143,13 +146,13 @@ func (r Reader) credentials(ctx context.Context, owner *clusterv1.Cluster) ([]by
 	key := client.ObjectKey{Namespace: owner.Namespace, Name: ref.Name}
 	var kcp kcpv1.KubeadmControlPlane
 	if r.Management.Get(ctx, key, &kcp) != nil || key != client.ObjectKeyFromObject(&kcp) || !active(&kcp) || !owned(&kcp, owner) ||
-		kcp.Labels[clusterv1.ClusterNameLabel] != owner.Name {
+		kcp.Labels[clusterv1.ClusterNameLabel] != owner.Name || (pin != nil && pin.KCPUID != kcp.UID) {
 		return nil, ErrUnavailable
 	}
 	key.Name = owner.Name + "-kubeconfig"
 	var secret corev1.Secret
 	if r.Management.Get(ctx, key, &secret) != nil || key != client.ObjectKeyFromObject(&secret) || !active(&secret) ||
-		secret.Type != clusterv1.ClusterSecretType || secret.Labels[clusterv1.ClusterNameLabel] != owner.Name || len(secret.OwnerReferences) != 1 {
+		(pin != nil && secret.UID != pin.SecretUID) || secret.Type != clusterv1.ClusterSecretType || secret.Labels[clusterv1.ClusterNameLabel] != owner.Name || len(secret.OwnerReferences) != 1 {
 		return nil, ErrUnavailable
 	}
 	controller := metav1.GetControllerOf(&secret)
@@ -163,12 +166,23 @@ func (r Reader) credentials(ctx context.Context, owner *clusterv1.Cluster) ([]by
 // Never let clientcmd apply local defaults, load files or execute plugins.
 func clientTLS(data []byte, name, endpoint string) (*tls.Config, error) {
 	var raw configv1.Config
-	if len(data) == 0 || yaml.UnmarshalStrict(data, &raw) != nil || len(raw.Clusters) != 1 || len(raw.AuthInfos) != 1 {
+	defer wipe(&raw)
+	return parseTLS(data, name, endpoint, &raw)
+}
+
+func wipe(raw *configv1.Config) {
+	for i := range raw.AuthInfos {
+		clear(raw.AuthInfos[i].AuthInfo.ClientKeyData)
+	}
+}
+
+func parseTLS(data []byte, name, endpoint string, raw *configv1.Config) (*tls.Config, error) {
+	if len(data) == 0 || yaml.UnmarshalStrict(data, raw) != nil || len(raw.Clusters) != 1 || len(raw.AuthInfos) != 1 {
 		return nil, ErrUnavailable
 	}
 	ca := raw.Clusters[0].Cluster.CertificateAuthorityData
 	auth := raw.AuthInfos[0].AuthInfo
-	defer clear(auth.ClientKeyData)
+
 	user := name + "-admin"
 	selected := user + "@" + name
 	expected := configv1.Config{
@@ -177,7 +191,7 @@ func clientTLS(data []byte, name, endpoint string) (*tls.Config, error) {
 		Contexts:  []configv1.NamedContext{{Name: selected, Context: configv1.Context{Cluster: name, AuthInfo: user}}},
 		AuthInfos: []configv1.NamedAuthInfo{{Name: user, AuthInfo: configv1.AuthInfo{ClientCertificateData: auth.ClientCertificateData, ClientKeyData: auth.ClientKeyData}}},
 	}
-	if !reflect.DeepEqual(raw, expected) {
+	if !reflect.DeepEqual(*raw, expected) {
 		return nil, ErrUnavailable
 	}
 	roots := x509.NewCertPool()
@@ -209,12 +223,18 @@ func newAPI(cfg *tls.Config, endpoint clusterv1.APIEndpoint) *workloadAPI {
 var errNotFound = errors.New("WorkloadObjectNotFound")
 
 func (api *workloadAPI) get(ctx context.Context, path string, out any) error {
+	return api.request(ctx, http.MethodGet, path, nil, http.StatusOK, out)
+}
+func (api *workloadAPI) request(ctx context.Context, method, path string, body io.Reader, status int, out any) error {
 	const limit = 8 << 20
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, api.origin+path, nil)
+	req, err := http.NewRequestWithContext(ctx, method, api.origin+path, body)
 	if err != nil {
 		return ErrUnavailable
 	}
 	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	resp, err := api.client.Do(req)
 	if err != nil {
 		return ErrUnavailable
@@ -223,7 +243,7 @@ func (api *workloadAPI) get(ctx context.Context, path string, out any) error {
 	if resp.StatusCode == http.StatusNotFound {
 		return errNotFound
 	}
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != status {
 		return ErrUnavailable
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
