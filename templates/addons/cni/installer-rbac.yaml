@@ -1,0 +1,125 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: capz-cni-installer
+  namespace: kube-system
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: capz-cni-installer
+  namespace: kube-system
+rules:
+- apiGroups: [""]
+  resources: [serviceaccounts, configmaps]
+  verbs: [create]
+- apiGroups: [""]
+  resources: [serviceaccounts]
+  resourceNames: [calico-node, calico-cni-plugin, calico-kube-controllers]
+  verbs: [get]
+- apiGroups: [""]
+  resources: [configmaps]
+  resourceNames: [kubeadm-config, calico-config]
+  verbs: [get]
+- apiGroups: [apps]
+  resources: [daemonsets, deployments]
+  verbs: [create]
+- apiGroups: [apps]
+  resources: [daemonsets]
+  resourceNames: [calico-node]
+  verbs: [get]
+- apiGroups: [apps]
+  resources: [deployments]
+  resourceNames: [calico-kube-controllers]
+  verbs: [get]
+- apiGroups: [policy]
+  resources: [poddisruptionbudgets]
+  verbs: [create]
+- apiGroups: [policy]
+  resources: [poddisruptionbudgets]
+  resourceNames: [calico-kube-controllers]
+  verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: capz-cni-installer
+  namespace: kube-system
+subjects:
+- kind: ServiceAccount
+  name: capz-cni-installer
+  namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: capz-cni-installer
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: capz-cni-installer
+subjects:
+- kind: ServiceAccount
+  name: capz-cni-installer
+  namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: capz-cni-installer
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: capz-cni-installer
+rules:
+- apiGroups: [""]
+  resources: [namespaces]
+  resourceNames: [kube-system]
+  verbs: [get]
+- nonResourceURLs: [/version]
+  verbs: [get]
+- apiGroups: [authentication.k8s.io]
+  resources: [selfsubjectreviews]
+  verbs: [create]
+- apiGroups: [authorization.k8s.io]
+  resources: [selfsubjectaccessreviews]
+  verbs: [create]
+- apiGroups: [rbac.authorization.k8s.io]
+  resources: [clusterroles]
+  resourceNames: [calico-node, calico-cni-plugin, calico-kube-controllers, calico-tier-getter]
+  verbs: [get]
+- apiGroups: [rbac.authorization.k8s.io]
+  resources: [clusterrolebindings]
+  resourceNames: [calico-node, calico-cni-plugin, calico-kube-controllers, calico-tier-getter]
+  verbs: [get]
+- apiGroups: [apiextensions.k8s.io]
+  resources: [customresourcedefinitions]
+  verbs: [create]
+- apiGroups: [apiextensions.k8s.io]
+  resources: [customresourcedefinitions]
+  verbs: [get]
+  resourceNames:
+  - bgpconfigurations.crd.projectcalico.org
+  - bgpfilters.crd.projectcalico.org
+  - bgppeers.crd.projectcalico.org
+  - blockaffinities.crd.projectcalico.org
+  - caliconodestatuses.crd.projectcalico.org
+  - clusterinformations.crd.projectcalico.org
+  - felixconfigurations.crd.projectcalico.org
+  - globalnetworkpolicies.crd.projectcalico.org
+  - globalnetworksets.crd.projectcalico.org
+  - hostendpoints.crd.projectcalico.org
+  - ipamblocks.crd.projectcalico.org
+  - ipamconfigs.crd.projectcalico.org
+  - ipamhandles.crd.projectcalico.org
+  - ippools.crd.projectcalico.org
+  - ipreservations.crd.projectcalico.org
+  - kubecontrollersconfigurations.crd.projectcalico.org
+  - networkpolicies.crd.projectcalico.org
+  - networksets.crd.projectcalico.org
+  - stagedglobalnetworkpolicies.crd.projectcalico.org
+  - stagedkubernetesnetworkpolicies.crd.projectcalico.org
+  - stagednetworkpolicies.crd.projectcalico.org
+  - tiers.crd.projectcalico.org
+  - clusternetworkpolicies.policy.networking.k8s.io

@@ -1,0 +1,28 @@
+{
+  "kubernetes": "v1.37.4",
+  "architecture": "linux/amd64",
+  "materials": {
+    "calico.yaml": {
+      "sha256": "2de8f47595fb9c41b3f47d7b767a1f8e72ecf84057af834738ff12689a234da5",
+      "source": "https://raw.githubusercontent.com/projectcalico/calico/v3.33.0/manifests/calico.yaml",
+      "version": "v3.33.0"
+    }
+  },
+  "images": [
+    {
+      "config": "sha256:4ad92d437c956a625db81b6d3d669956a5a275e9db3966abbb2e92718de4dfd4",
+      "manifest": "sha256:3eba6eb95b51b337bf255ecaf5c669b4b2ba04f9f813aa89785aa6853ecf9817",
+      "name": "quay.io/calico/calico:v3.33.0"
+    },
+    {
+      "config": "sha256:93e6f0b640645b62626a00c55e5252c361bc3166bf695c4b385cbea4d045fb69",
+      "manifest": "sha256:224903e17a8d0588a6b9781331bd64935b0ef741a4208043f7dd9fcc834fc7cd",
+      "name": "quay.io/calico/node:v3.33.0"
+    },
+    {
+      "config": "sha256:d4cd73c87e181c2243e4a13b5e0eaae461b6588e439f5d5148517f5b0986bc24",
+      "manifest": "sha256:ae6464c7d8ffae03f2f26ed411a5b69e91baf31d8d538923645459f4f301a917",
+      "name": "quay.io/calico/third-party-cni-plugins:v3.33.0"
+    }
+  ]
+}
