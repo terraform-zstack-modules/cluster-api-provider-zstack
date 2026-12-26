@@ -11,7 +11,7 @@
   "connectionVerified": true,
   "dataSource": "zstack",
   "workerCapacity": 4,
-  "templateDigest": "sha256:8783f1d6a49a964abeb502ef7e5a72bdebf97497323695e4c0820883e8942cc3",
+  "templateDigest": "sha256:91ce53d6fbfa538bcd3ac1c669e9ebecf67679e3a07161ab5da3738304572b10",
   "controlPlane": {
     "offering": "33333333333333333333333333333333",
     "rootDiskGiB": 40

@@ -79,6 +79,8 @@ spec:
       - test "$(cloud-id)" = "${ZSTACK_DATASOURCE}" && cloud-init query v1.instance_id | grep -Eq '^[0-9a-f]{32}$' || exit 1
       - check-node-runtime || exit 1
     initConfiguration:
+      timeouts:
+        kubernetesAPICallSeconds: 300
       nodeRegistration:
         name: "node-{{ v1.instance_id }}"
         criSocket: unix:///run/containerd/containerd.sock

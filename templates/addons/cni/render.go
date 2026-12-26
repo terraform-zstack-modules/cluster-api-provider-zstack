@@ -158,6 +158,9 @@ func Render(t Target, runtimeLock []byte) ([]unstructured.Unstructured, error) {
 		`calico_backend: "bird"`, `calico_backend: "vxlan"`,
 		`veth_mtu: "0"`, `veth_mtu: "`+strconv.Itoa(t.MTU)+`"`,
 		"imagePullPolicy: IfNotPresent", "imagePullPolicy: Never",
+		// Match the controller's liveness budget. Starting the same health
+		// binary can exceed the default one second on virtualized workers.
+		"                - --type=readiness\n", "                - --type=readiness\n            timeoutSeconds: 10\n",
 		`value: "k8s,bgp"`, `value: "k8s"`,
 		"CALICO_IPV4POOL_IPIP\n              value: \"Always\"", "CALICO_IPV4POOL_IPIP\n              value: \"Never\"",
 		"CALICO_IPV4POOL_VXLAN\n              value: \"Never\"", "CALICO_IPV4POOL_VXLAN\n              value: \"Always\"",

@@ -179,6 +179,18 @@ func (r *WorkloadReport) inspectMember(m *MemberStatus, e identity.NodeEvidence,
 	uid, reason := e.Verify(nodes)
 	if reason != identity.VerifiedNode {
 		r.block(m.MachineName, identityStage, reason, verifyOwner)
+		// With an external cloud provider the kubelet can publish only a
+		// hostname until initialization. Report the actual taint separately,
+		// without binding this Node or granting scheduling eligibility.
+		if reason == "NodeAddressMismatch" {
+			for i := range nodes {
+				n := &nodes[i]
+				if n.Name == e.Machine.Status.NodeRef.Name && n.Spec.ProviderID == e.InfrastructureID {
+					r.cloudPending(n)
+					break
+				}
+			}
+		}
 		return
 	}
 	if e.PinnedUID == "" {
@@ -224,15 +236,27 @@ func (r *WorkloadReport) node(m *MemberStatus, n *corev1.Node) {
 	if !m.ControlPlane && n.Spec.Unschedulable {
 		r.block(n.Name, scheduling, "WorkerCordoned", "核对维护或排空状态，再按上游流程恢复调度")
 	}
+	if r.cloudPending(n) {
+		m.WorkerEligible = false
+	}
 	for _, taint := range n.Spec.Taints {
-		if taint.Key == "node.cloudprovider.kubernetes.io/uninitialized" {
-			m.WorkerEligible = false
-			r.block(n.Name, scheduling, "CloudInitializationPending", "核对 kubelet 云初始化配置和镜像，无外部 CCM 时按上游流程替换，禁止手工移除污点")
-		} else if !m.ControlPlane && (taint.Effect == corev1.TaintEffectNoSchedule || taint.Effect == corev1.TaintEffectNoExecute) {
+		if taint.Key != uninitialized && !m.ControlPlane && (taint.Effect == corev1.TaintEffectNoSchedule || taint.Effect == corev1.TaintEffectNoExecute) {
 			m.WorkerEligible = false
 			r.block(n.Name, scheduling, "WorkerTainted", "核对工作节点污点及压力来源，恢复普通调度，不添加特殊容忍")
 		}
 	}
+}
+
+const uninitialized = "node.cloudprovider.kubernetes.io/uninitialized"
+
+func (r *WorkloadReport) cloudPending(n *corev1.Node) bool {
+	for _, taint := range n.Spec.Taints {
+		if taint.Key == uninitialized {
+			r.block(n.Name, scheduling, "CloudInitializationPending", "核对 kubelet 云初始化配置和镜像，无外部 CCM 时按上游流程替换，禁止手工移除污点")
+			return true
+		}
+	}
+	return false
 }
 
 // CheckPlacement validates a fresh ordinary Pod observation supplied by the

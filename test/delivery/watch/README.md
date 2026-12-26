@@ -1,5 +1,7 @@
 # 查询交付进度
 
+没有外部 CCM 却启用外部云初始化时，节点可能只公布主机名。此时查询保留 Machine 的 `NodeAddressMismatch`，并在同一 providerID 和 NodeRef 指向的 Node 上单独报告实测到的 `CloudInitializationPending` 污点。缺少内部地址本身不能证明云初始化阻塞。两项诊断都不授予节点身份或调度资格。
+
 在可信构建环境从仓库根目录运行 `go build -o capz-status ./test/delivery/watch/cmd`。交付匹配管理机架构的二进制。运行时无需 go、kubectl 或外网源。
 
 ## 权限与受保护文件
