@@ -41,7 +41,71 @@ spec:
             type: object
           spec:
             description: spec defines the desired state of ZStackCluster
+            properties:
+              connectionSecret:
+                description: connectionSecret names a credential Secret in this namespace.
+                maxLength: 253
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                type: string
+              controlPlaneEndpoint:
+                description: controlPlaneEndpoint is published by the provider after
+                  reservation.
+                minProperties: 1
+                properties:
+                  host:
+                    description: host is the hostname on which the API server is serving.
+                    maxLength: 512
+                    minLength: 1
+                    type: string
+                  port:
+                    description: port is the port on which the API server is serving.
+                    format: int32
+                    maximum: 65535
+                    minimum: 1
+                    type: integer
+                type: object
+              endpointPolicy:
+                description: EndpointPolicy determines who publishes the API address.
+                enum:
+                - external
+                - managed
+                type: string
+                x-kubernetes-validations:
+                - message: endpoint ownership is immutable
+                  rule: self == oldSelf
+              networkID:
+                description: networkID references the node network in the selected
+                  project.
+                pattern: ^[^[:space:]]+$
+                type: string
+              platform:
+                description: Platform selects the connection backend.
+                enum:
+                - cloud
+                - zsvirt
+                type: string
+                x-kubernetes-validations:
+                - message: platform is immutable
+                  rule: self == oldSelf
+              project:
+                pattern: ^[^[:space:]]+$
+                type: string
+                x-kubernetes-validations:
+                - message: project is immutable
+                  rule: self == oldSelf
+            required:
+            - connectionSecret
+            - endpointPolicy
+            - networkID
+            - platform
+            - project
             type: object
+            x-kubernetes-validations:
+            - message: external endpoints belong on the owning Cluster
+              rule: '!has(self.controlPlaneEndpoint) || self.endpointPolicy == ''managed'''
+            - message: endpoint requires both host and port
+              rule: '!has(self.controlPlaneEndpoint) || (has(self.controlPlaneEndpoint.host)
+                && has(self.controlPlaneEndpoint.port))'
           status:
             description: status defines the observed state of ZStackCluster
             properties:
@@ -105,6 +169,91 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              failureDomains:
+                items:
+                  description: |-
+                    FailureDomain is the Schema for Cluster API failure domains.
+                    It allows controllers to understand how many failure domains a cluster can optionally span across.
+                  properties:
+                    attributes:
+                      additionalProperties:
+                        type: string
+                      description: attributes is a free form map of attributes an
+                        infrastructure provider might use or require.
+                      type: object
+                    controlPlane:
+                      description: controlPlane determines if this failure domain
+                        is suitable for use by control plane machines.
+                      type: boolean
+                    name:
+                      description: name is the name of the failure domain.
+                      maxLength: 256
+                      minLength: 1
+                      type: string
+                  required:
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              initialization:
+                description: initialization reports network and endpoint prerequisites,
+                  independent of API server health.
+                properties:
+                  provisioned:
+                    type: boolean
+                type: object
+              operation:
+                description: |-
+                  OperationReceipt reports progress without carrying request or response bodies.
+                  It is an observation, never authorization to modify a resource.
+                properties:
+                  id:
+                    minLength: 1
+                    type: string
+                  lastTransitionTime:
+                    format: date-time
+                    type: string
+                  phase:
+                    minLength: 1
+                    type: string
+                  taskID:
+                    type: string
+                  type:
+                    minLength: 1
+                    type: string
+                required:
+                - id
+                - lastTransitionTime
+                - phase
+                - type
+                type: object
+              ownedEndpointID:
+                description: ownedEndpointID identifies only a provider-created endpoint.
+                type: string
+              verifiedScope:
+                description: |-
+                  VerifiedScope records non-secret identifiers established by the controller.
+                  The namespace is that of the owning ZStackCluster.
+                properties:
+                  connectionID:
+                    minLength: 1
+                    type: string
+                  platform:
+                    description: Platform selects the connection backend.
+                    enum:
+                    - cloud
+                    - zsvirt
+                    type: string
+                  project:
+                    minLength: 1
+                    type: string
+                required:
+                - connectionID
+                - platform
+                - project
+                type: object
             type: object
         required:
         - spec

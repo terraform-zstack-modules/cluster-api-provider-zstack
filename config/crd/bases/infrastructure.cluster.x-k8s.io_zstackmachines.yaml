@@ -41,10 +41,77 @@ spec:
             type: object
           spec:
             description: spec defines the desired state of ZStackMachine
+            properties:
+              cpu:
+                description: cpu is the number of virtual CPU cores.
+                format: int32
+                minimum: 1
+                type: integer
+              imageID:
+                pattern: ^[^[:space:]]+$
+                type: string
+              memoryBytes:
+                format: int64
+                minimum: 1
+                type: integer
+              networkID:
+                description: networkID selects the primary NIC network within the
+                  cluster project.
+                pattern: ^[^[:space:]]+$
+                type: string
+              offeringID:
+                pattern: ^[^[:space:]]+$
+                type: string
+              providerID:
+                description: providerID is published by the machine controller for
+                  exact Node matching.
+                minLength: 1
+                type: string
+              rootDiskGiB:
+                format: int64
+                minimum: 1
+                type: integer
+            required:
+            - imageID
+            - networkID
+            - rootDiskGiB
             type: object
+            x-kubernetes-validations:
+            - message: provide either offeringID or both cpu and memoryBytes
+              rule: 'has(self.offeringID) ? (!has(self.cpu) && !has(self.memoryBytes))
+                : (has(self.cpu) && has(self.memoryBytes))'
           status:
             description: status defines the observed state of ZStackMachine
             properties:
+              addresses:
+                description: MachineAddresses is a slice of MachineAddress items to
+                  be used by infrastructure providers.
+                items:
+                  description: MachineAddress contains information for the node's
+                    address.
+                  properties:
+                    address:
+                      description: address is the machine address.
+                      maxLength: 256
+                      minLength: 1
+                      type: string
+                    type:
+                      description: type is the machine address type, one of Hostname,
+                        ExternalIP, InternalIP, ExternalDNS or InternalDNS.
+                      enum:
+                      - Hostname
+                      - ExternalIP
+                      - InternalIP
+                      - ExternalDNS
+                      - InternalDNS
+                      type: string
+                  required:
+                  - address
+                  - type
+                  type: object
+                maxItems: 256
+                type: array
+                x-kubernetes-list-type: atomic
               conditions:
                 description: conditions summarize the latest observations.
                 items:
@@ -105,6 +172,44 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              failureDomain:
+                type: string
+              initialization:
+                description: initialization reports provisioning with known identity
+                  and addresses.
+                properties:
+                  provisioned:
+                    type: boolean
+                type: object
+              operation:
+                description: |-
+                  OperationReceipt reports progress without carrying request or response bodies.
+                  It is an observation, never authorization to modify a resource.
+                properties:
+                  id:
+                    minLength: 1
+                    type: string
+                  lastTransitionTime:
+                    format: date-time
+                    type: string
+                  phase:
+                    minLength: 1
+                    type: string
+                  taskID:
+                    type: string
+                  type:
+                    minLength: 1
+                    type: string
+                required:
+                - id
+                - lastTransitionTime
+                - phase
+                - type
+                type: object
+              vmUUID:
+                description: vmUUID is the observed identity, never the authoritative
+                  instance binding.
+                type: string
             type: object
         required:
         - spec

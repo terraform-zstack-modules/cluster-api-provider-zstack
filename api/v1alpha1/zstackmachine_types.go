@@ -19,13 +19,70 @@ package v1alpha1
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 )
 
-// ZStackMachineSpec defines the desired state of ZStackMachine.
-type ZStackMachineSpec struct{}
+// InstanceBindingAnnotation is reserved on concrete ZStackMachines for the
+// controller's immutable scope, owner UIDs and preallocated VM identity.
+// Admission must restrict writes before this annotation can be trusted.
+const InstanceBindingAnnotation = "infrastructure.cluster.x-k8s.io/zstack-instance-binding"
+
+// MachineParameters contains only reusable inputs shared by machines and templates.
+// +kubebuilder:validation:XValidation:rule="has(self.offeringID) ? (!has(self.cpu) && !has(self.memoryBytes)) : (has(self.cpu) && has(self.memoryBytes))",message="provide either offeringID or both cpu and memoryBytes"
+type MachineParameters struct {
+	// +kubebuilder:validation:Pattern="^[^[:space:]]+$"
+	ImageID string `json:"imageID"`
+
+	// networkID selects the primary NIC network within the cluster project.
+	// +kubebuilder:validation:Pattern="^[^[:space:]]+$"
+	NetworkID string `json:"networkID"`
+
+	// +kubebuilder:validation:Minimum=1
+	RootDiskGiB int64 `json:"rootDiskGiB"`
+
+	// +kubebuilder:validation:Pattern="^[^[:space:]]+$"
+	// +optional
+	OfferingID string `json:"offeringID,omitempty"`
+
+	// cpu is the number of virtual CPU cores.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	CPU int32 `json:"cpu,omitempty"`
+
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MemoryBytes int64 `json:"memoryBytes,omitempty"`
+}
+
+// ZStackMachineSpec adds per-machine output to the cloned parameters.
+type ZStackMachineSpec struct {
+	MachineParameters `json:",inline"`
+
+	// providerID is published by the machine controller for exact Node matching.
+	// +kubebuilder:validation:MinLength=1
+	// +optional
+	ProviderID string `json:"providerID,omitempty"`
+}
 
 // ZStackMachineStatus defines the observed state of ZStackMachine.
 type ZStackMachineStatus struct {
+	// initialization reports provisioning with known identity and addresses.
+	// +optional
+	Initialization InitializationStatus `json:"initialization,omitempty,omitzero"`
+
+	// +optional
+	Addresses clusterv1.MachineAddresses `json:"addresses,omitempty"`
+
+	// +optional
+	FailureDomain string `json:"failureDomain,omitempty"`
+
+	// vmUUID is the observed identity, never the authoritative instance binding.
+	// +optional
+	VMUUID string `json:"vmUUID,omitempty"`
+
+	// +optional
+	Operation *OperationReceipt `json:"operation,omitempty"`
+
 	// conditions summarize the latest observations.
 	// +listType=map
 	// +listMapKey=type

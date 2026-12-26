@@ -42,7 +42,57 @@ spec:
             type: object
           spec:
             description: spec defines the desired state of ZStackMachineTemplate
+            properties:
+              template:
+                description: ZStackMachineTemplateResource excludes per-instance metadata,
+                  outputs and status.
+                properties:
+                  spec:
+                    description: MachineParameters contains only reusable inputs shared
+                      by machines and templates.
+                    properties:
+                      cpu:
+                        description: cpu is the number of virtual CPU cores.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                      imageID:
+                        pattern: ^[^[:space:]]+$
+                        type: string
+                      memoryBytes:
+                        format: int64
+                        minimum: 1
+                        type: integer
+                      networkID:
+                        description: networkID selects the primary NIC network within
+                          the cluster project.
+                        pattern: ^[^[:space:]]+$
+                        type: string
+                      offeringID:
+                        pattern: ^[^[:space:]]+$
+                        type: string
+                      rootDiskGiB:
+                        format: int64
+                        minimum: 1
+                        type: integer
+                    required:
+                    - imageID
+                    - networkID
+                    - rootDiskGiB
+                    type: object
+                    x-kubernetes-validations:
+                    - message: provide either offeringID or both cpu and memoryBytes
+                      rule: 'has(self.offeringID) ? (!has(self.cpu) && !has(self.memoryBytes))
+                        : (has(self.cpu) && has(self.memoryBytes))'
+                required:
+                - spec
+                type: object
+            required:
+            - template
             type: object
+            x-kubernetes-validations:
+            - message: create a new template instead of changing machine parameters
+              rule: self == oldSelf
         required:
         - spec
         type: object

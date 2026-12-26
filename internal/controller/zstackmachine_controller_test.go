@@ -54,7 +54,7 @@ var _ = Describe("ZStackMachine Controller", func() {
 						Name:      resourceName,
 						Namespace: resourceNamespace,
 					},
-					// TODO(user): Specify other spec details if needed.
+					Spec: infrastructurev1alpha1.ZStackMachineSpec{MachineParameters: machineParameters()},
 				}
 				Expect(k8sClient.Create(ctx, resource)).To(Succeed())
 			}

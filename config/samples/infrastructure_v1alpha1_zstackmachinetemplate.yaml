@@ -5,4 +5,10 @@ metadata:
     app.kubernetes.io/name: cluster-api-provider-zstack
     app.kubernetes.io/managed-by: kustomize
   name: zstackmachinetemplate-sample
-spec: {}
+spec:
+  template:
+    spec:
+      imageID: image-demo-1
+      networkID: network-a
+      offeringID: worker-demo
+      rootDiskGiB: 40

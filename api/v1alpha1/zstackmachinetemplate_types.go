@@ -21,8 +21,16 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// ZStackMachineTemplateSpec defines the desired state of ZStackMachineTemplate.
-type ZStackMachineTemplateSpec struct{}
+// ZStackMachineTemplateSpec is versioned by creating a replacement template.
+// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="create a new template instead of changing machine parameters"
+type ZStackMachineTemplateSpec struct {
+	Template ZStackMachineTemplateResource `json:"template"`
+}
+
+// ZStackMachineTemplateResource excludes per-instance metadata, outputs and status.
+type ZStackMachineTemplateResource struct {
+	Spec MachineParameters `json:"spec"`
+}
 
 // +kubebuilder:object:root=true
 // +kubebuilder:metadata:labels="cluster.x-k8s.io/v1beta2=v1alpha1"
