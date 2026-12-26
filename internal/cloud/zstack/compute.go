@@ -176,7 +176,10 @@ func (s *session) LookupVM(ctx context.Context, b c.Binding) ([]c.Instance, c.Re
 	vm := vms[0]
 	instance := c.Instance{Binding: b, Protected: true}
 	switch vm.State {
-	case "Running", "Stopped":
+	case "Running":
+		instance.Running = true
+		instance.State = c.Present
+	case "Stopped":
 		instance.State = c.Present
 	case "Destroyed":
 		instance.State = c.InRecycleBin

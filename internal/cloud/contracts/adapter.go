@@ -188,6 +188,7 @@ type Instance struct {
 	Protected bool // Ownership backed by protected platform evidence.
 	Addresses []string
 	State     InstanceState
+	Running   bool // Present also includes stopped VMs. Only an explicit running observation sets this.
 }
 
 // Observer has no mutation methods. A missing job requires reading the original

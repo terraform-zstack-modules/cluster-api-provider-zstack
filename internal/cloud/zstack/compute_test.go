@@ -147,11 +147,13 @@ func TestLostReceiptNeverRetries(t *testing.T) {
 }
 
 func TestReadbackRequiresProtectedOwner(t *testing.T) {
+	const liveMatch = "running and protected"
 	for _, tc := range []struct {
 		label, vm, account, tag string
 		want                    c.Reason
 	}{
-		{"match", machineID, accountID, workerName, c.NoFailure},
+		{liveMatch, machineID, accountID, workerName, c.NoFailure},
+		{"stopped", machineID, accountID, workerName, c.NoFailure},
 		{"missing", "", accountID, workerName, c.NotFound},
 		{"same-name", otherID, accountID, workerName, c.Conflict},
 		{"account", machineID, otherID, workerName, c.Conflict},
@@ -168,9 +170,13 @@ func TestReadbackRequiresProtectedOwner(t *testing.T) {
 					if r.URL.Query().Get("q") != "uuid="+machineID {
 						t.Error("not queried by original UUID")
 					}
-					vm := fmt.Sprintf(`{"name":"worker","uuid":%q,"state":"Running","vmNics":[
+					state := running
+					if tc.label == "stopped" {
+						state = "Stopped"
+					}
+					vm := fmt.Sprintf(`{"name":"worker","uuid":%q,"state":%q,"vmNics":[
       {"ip":"192.0.2.10","vmInstanceUuid":%q,"l3NetworkUuid":%q},
-      {"ip":"192.0.2.11","vmInstanceUuid":%q,"l3NetworkUuid":%q}]}`, tc.vm, machineID, networkID, otherID, networkID)
+      {"ip":"192.0.2.11","vmInstanceUuid":%q,"l3NetworkUuid":%q}]}`, tc.vm, state, machineID, networkID, otherID, networkID)
 					if tc.vm == "" {
 						vm = ""
 					}
@@ -205,7 +211,7 @@ func TestReadbackRequiresProtectedOwner(t *testing.T) {
 					}
 					return
 				}
-				if len(instances) != 1 || !instances[0].Protected || !slices.Equal(instances[0].Addresses, []string{"192.0.2.10"}) ||
+				if len(instances) != 1 || instances[0].State != c.Present || instances[0].Running != (tc.label == liveMatch) || !instances[0].Protected || !slices.Equal(instances[0].Addresses, []string{"192.0.2.10"}) ||
 					receipt.Outcome() != c.Completed {
 					t.Error("missing verified instance")
 				}
