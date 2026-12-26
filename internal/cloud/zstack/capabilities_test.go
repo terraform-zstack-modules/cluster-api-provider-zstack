@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -30,6 +31,7 @@ import (
 	"time"
 
 	"github.com/zstackio/zstack-sdk-go-v2/pkg/param"
+	"github.com/zstackio/zstack-sdk-go-v2/pkg/view"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -68,12 +70,12 @@ func (r secrets) Get(_ context.Context, k client.ObjectKey, obj client.Object, _
 }
 
 type fixture struct {
-	wrongHost, redirectLogin bool
-	profile                  Profile
-	permission               map[string]string
-	network                  string
-	extra                    http.HandlerFunc
-	logins, logouts, writes  atomic.Int32
+	wrongHost, redirectLogin, logoutObject bool
+	profile                                Profile
+	permission                             map[string]string
+	network                                string
+	extra                                  http.HandlerFunc
+	logins, logouts, writes                atomic.Int32
 }
 
 func newFixture() *fixture {
@@ -82,7 +84,7 @@ func newFixture() *fixture {
 		profile: Profile{Scope: scope, AccountUUID: accountID, NetworkID: networkID,
 			APIs: map[c.Permission][]string{}, MaxBootstrapBytes: 64, ProtectedBindings: true},
 		permission: map[string]string{},
-		network: fmt.Sprintf(`{"inventories":[{"uuid":%q,"state":"Enabled","networkServices":[
+		network: fmt.Sprintf(`{"inventories":[{"uuid":%q,"state":"Enabled","createDate":"Jan 2, 2025 3:04:05 PM","networkServices":[
    {"l3NetworkUuid":%q,"networkServiceProviderUuid":"provider","networkServiceType":"DHCP"},
    {"l3NetworkUuid":%q,"networkServiceProviderUuid":"provider","networkServiceType":"Userdata"}]}]}`, networkID, networkID, networkID),
 	}
@@ -104,12 +106,16 @@ func (f *fixture) serve(t *testing.T, w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "https://other.invalid/private", http.StatusFound)
 			return
 		}
-		var body param.LogInByUserParam
-		if json.NewDecoder(r.Body).Decode(&body) != nil || body.LogInByUser.AccountName != "demo" || body.LogInByUser.UserName != "sub" ||
-			body.LogInByUser.Password != fmt.Sprintf("%x", sha512.Sum512([]byte("synthetic"))) || r.Header.Get("Authorization") != "" {
-			t.Error("wrong login")
+		var body map[string]map[string]string
+		if json.NewDecoder(r.Body).Decode(&body) != nil {
+			t.Error("invalid login payload")
 		}
-		_, _ = fmt.Fprintf(w, `{"inventory":{"uuid":%q,"accountUuid":%q,"userUuid":%q}}`, sessionID, accountID, userID)
+		fields := body["logInByUser"]
+		if len(body) != 1 || len(fields) != 3 || fields["accountName"] != "demo" || fields["userName"] != "sub" ||
+			fields["password"] != fmt.Sprintf("%x", sha512.Sum512([]byte("synthetic"))) || r.Header.Get("Authorization") != "" {
+			t.Error("expected only account name, user name and password digest")
+		}
+		_, _ = fmt.Fprintf(w, `{"inventory":{"uuid":%q,"accountUuid":%q,"userUuid":%q,"createDate":"Jan 2, 2025 3:04:05 PM","expiredDate":"2025-01-02T10:00:00Z"}}`, sessionID, accountID, userID)
 		return
 	}
 	if r.Header.Get("Authorization") != "OAuth "+sessionID || r.Header.Get("X-Session-Id") != sessionID {
@@ -132,6 +138,10 @@ func (f *fixture) serve(t *testing.T, w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprint(w, f.network)
 	case "DELETE " + api + "accounts/sessions/" + sessionID:
 		f.logouts.Add(1)
+		if f.logoutObject {
+			_, _ = fmt.Fprint(w, `{}`)
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		if r.Method == http.MethodPost {
@@ -254,5 +264,60 @@ func TestLoginTrustBoundary(t *testing.T) {
 				t.Fatalf("expected %v and %d login calls; got matching error=%t and %d calls", tc.expected, tc.logins, err == tc.expected, f.logins.Load())
 			}
 		})
+	}
+}
+
+func TestLogoutEmptyObject(t *testing.T) {
+	f := newFixture()
+	f.logoutObject = true
+	f.profile.ProtectedBindings = false
+	f.assertBlocked(t, identity.ErrPermissionUnknown)
+}
+
+func TestWireDates(t *testing.T) {
+	const legacy = `"Jan 2, 2025 3:04:05 PM"`
+	const rfc = `"2025-01-02T07:04:05Z"`
+	for _, tc := range []struct {
+		name, date string
+		valid      bool
+	}{
+		{"legacy", legacy, true}, {"rfc", rfc, true}, {"unknown format", `"01/02/25"`, false}, {"invalid day", `"Feb 31, 2025 3:04:05 PM"`, false}, {"number", "123456", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := fmt.Sprintf(`{"inventory":{"name":"Jan 2, 2025 3:04:05 PM","createDate":%s,"vmNics":[{"lastOpDate":%s}],"allVolumes":[{"lastAttachDate":%s}],"extra":{"createDate":"unrelated"}}}`, legacy, tc.date, rfc)
+			var result submission
+			got := decodeResponse(&http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(payload))}, &result)
+			if !tc.valid {
+				if got != c.InvalidResponse {
+					t.Fatal("accepted malformed NIC timestamp")
+				}
+				return
+			}
+			if got != c.NoFailure || result.Inventory == nil {
+				t.Fatal("rejected SDK wire date")
+			}
+			vm := result.Inventory
+			expected := time.Date(2025, 1, 2, 7, 4, 5, 0, time.UTC)
+			if !vm.CreateDate.Equal(expected) || len(vm.VmNics) != 1 || !vm.VmNics[0].LastOpDate.Equal(expected) ||
+				len(vm.AllVolumes) != 1 || !vm.AllVolumes[0].LastAttachDate.Equal(expected) || vm.Name != "Jan 2, 2025 3:04:05 PM" {
+				t.Fatal("unexpected timestamp or modified string")
+			}
+		})
+	}
+}
+
+func TestAuditWireTypes(t *testing.T) {
+	var verified struct{ Inventories []view.AuditsInventoryView }
+	valid := `{"inventories":[{"createDate":"Jan 2, 2025 3:04:05 PM","createTime":1700000000001,"success":true}]}`
+	if got := decodeResponse(&http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(valid))}, &verified); got != c.NoFailure || len(verified.Inventories) != 1 || !verified.Inventories[0].Success || verified.Inventories[0].CreateTime != 1700000000001 {
+		t.Fatal("invalid audit observation")
+	}
+
+	for _, bad := range []string{`"createTime":"12"`, `"createTime":2.5`, `"success":"true"`, `"resourceUuid":123`, `"lastOpDate":"yesterday"`} {
+		var result struct{ Inventories []view.AuditsInventoryView }
+		payload := `{"inventories":[{"createDate":"Jan 2, 2025 3:04:05 PM",` + bad + `}]}`
+		if got := decodeResponse(&http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(payload))}, &result); got != c.InvalidResponse {
+			t.Error("accepted malformed audit field")
+		}
 	}
 }

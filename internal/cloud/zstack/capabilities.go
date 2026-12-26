@@ -31,8 +31,13 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
+	"unsafe"
 
+	jsoniter "github.com/json-iterator/go"
+	"github.com/modern-go/reflect2"
 	"github.com/zstackio/zstack-sdk-go-v2/pkg/param"
+	"github.com/zstackio/zstack-sdk-go-v2/pkg/util/timeutils"
 	"github.com/zstackio/zstack-sdk-go-v2/pkg/view"
 
 	c "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/contracts"
@@ -87,9 +92,11 @@ func NewOpen(resolve Resolve) identity.Open {
 		if json.Unmarshal(raw, &login) != nil || login.AccountName == "" || login.UserName == "" || login.Password == "" {
 			return nil, identity.ErrLoginFailed
 		}
-		// Only forward the three fields used by SDK logInByAccountUser.
-		body := param.LogInByUserParam{LogInByUser: param.LogInByUserDetailParam{
-			AccountName: login.AccountName, UserName: login.UserName, Password: fmt.Sprintf("%x", sha512.Sum512([]byte(login.Password))),
+		// The SDK field accountUuid has no omitempty. Even an empty string
+		// makes Cloud bypass its account-name lookup.
+		body := map[string]map[string]string{"logInByUser": {
+			"accountName": login.AccountName, "userName": login.UserName,
+			"password": fmt.Sprintf("%x", sha512.Sum512([]byte(login.Password))),
 		}}
 		var result struct{ Inventory view.SessionInventoryView }
 		reason, trustErr := s.exchange(ctx, http.MethodPut, "accounts/users/login", body, &result)
@@ -189,6 +196,34 @@ func (s *session) exchange(ctx context.Context, method, path string, payload, ou
 	return decodeResponse(resp, out), nil
 }
 
+// Keep the SDK inventory types, including nested NIC and volume dates.
+// Only this transport accepts the Cloud date layout. The SDK's generic
+// JSON converter also coerces scalar types and may log malformed values.
+var responseJSON = func() jsoniter.API {
+	api := jsoniter.Config{}.Froze()
+	api.RegisterExtension(jsoniter.DecoderExtension{reflect2.TypeOf(time.Time{}): cloudTimeDecoder{}})
+	return api
+}()
+
+type cloudTimeDecoder struct{}
+
+func (cloudTimeDecoder) Decode(dst unsafe.Pointer, iter *jsoniter.Iterator) {
+	if iter.ReadNil() {
+		return
+	}
+	value := iter.ReadString()
+	parsed, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil {
+		parsed, err = timeutils.ParseZStackDate(value)
+		if err != nil {
+			iter.ReportError("time.Time", "invalid Cloud timestamp")
+			return
+		}
+	}
+	// The local extension is registered for exactly time.Time.
+	*(*time.Time)(dst) = parsed
+}
+
 func decodeResponse(resp *http.Response, out any) c.Reason {
 	const limit = 4 << 20
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
@@ -218,7 +253,7 @@ func decodeResponse(resp *http.Response, out any) c.Reason {
 	if _, write := out.(*submission); !write && (resp.StatusCode != http.StatusOK || meta.Location != "") {
 		return c.InvalidResponse
 	}
-	if json.Unmarshal(data, out) != nil {
+	if responseJSON.Unmarshal(data, out) != nil {
 		return c.InvalidResponse
 	}
 	return c.NoFailure
