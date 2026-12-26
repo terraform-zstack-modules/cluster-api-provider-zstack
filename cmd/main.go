@@ -38,6 +38,8 @@ import (
 
 	infrastructurev1alpha1 "github.com/terraform-zstack-modules/cluster-api-provider-zstack/api/v1alpha1"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/controller"
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/registration"
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/cluster"
 	infradmission "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/webhook"
 	// +kubebuilder:scaffold:imports
 )
@@ -57,6 +59,7 @@ func init() {
 
 // nolint:gocyclo
 func main() {
+	var registrationPath string
 	var metricsAddr string
 	var metricsCertPath, metricsCertName, metricsCertKey string
 	var webhookCertPath, webhookCertName, webhookCertKey string
@@ -66,6 +69,8 @@ func main() {
 	var secureMetrics bool
 	var enableHTTP2 bool
 	var tlsOpts []func(*tls.Config)
+	flag.StringVar(&registrationPath, "registration-file", "",
+		"Absolute path of the read-only Cloud registration. Omit to deny Cloud operations.")
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
@@ -189,16 +194,29 @@ func main() {
 		os.Exit(1)
 	}
 
+	store := registration.Store{Path: registrationPath, Reader: mgr.GetAPIReader(), FirstCreate: controller.FirstCreate}
+	sessions, err := store.Sessions()
+	if err != nil {
+		setupLog.Error(err, "Cannot initialize Cloud session pool")
+		os.Exit(1)
+	}
 	if err := (&controller.ZStackClusterReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		APIReader: mgr.GetAPIReader(),
+		Observer:  cluster.Observer{CheckCluster: store.CheckCluster, Authorize: store.Authorize, Sessions: sessions},
+		Client:    mgr.GetClient(),
+		Scheme:    mgr.GetScheme(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "zstackcluster")
 		os.Exit(1)
 	}
 	if err := (&controller.ZStackMachineReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		APIReader:    mgr.GetAPIReader(),
+		Authorize:    store.Authorize,
+		CheckMachine: store.CheckMachine,
+		Sessions:     sessions,
+		Resolve:      store.Resolve,
+		Client:       mgr.GetClient(),
+		Scheme:       mgr.GetScheme(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "zstackmachine")
 		os.Exit(1)

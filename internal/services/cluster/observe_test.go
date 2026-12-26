@@ -119,3 +119,17 @@ func TestFailedObservationsDoNotPublish(t *testing.T) {
 		t.Fatal("lost retry boundary")
 	}
 }
+
+func TestRegistrationRequiredBeforeSession(t *testing.T) {
+	f := newObservation()
+	observer := Observer{Sessions: f, Authorize: func(context.Context, identity.Request) (identity.Registration, error) {
+		t.Fatal("attempted authorization before registration")
+		return identity.Registration{}, identity.ErrAccessDenied
+	}, CheckCluster: func(context.Context, *clusterv1.Cluster, *infrav1.ZStackCluster) (context.Context, error) {
+		return nil, errors.New("sensitive registration detail")
+	}}
+	result := observer.Observe(t.Context(), f.owner, f.infra)
+	if result.Binding != nil || result.Reason != "AccessDenied" || !result.Recheck || f.calls != 0 {
+		t.Fatal("did not safely defer unregistered cluster")
+	}
+}

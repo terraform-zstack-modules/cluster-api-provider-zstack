@@ -72,10 +72,11 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 	clusterCRD := filepath.Join(strings.TrimSpace(string(module)), "core", "config", "crd", "bases", "cluster.x-k8s.io_clusters.yaml")
 	machineCRD := filepath.Join(filepath.Dir(clusterCRD), "cluster.x-k8s.io_machines.yaml")
+	bootstrapCRD := filepath.Join(strings.TrimSpace(string(module)), "bootstrap", "kubeadm", "config", "crd", "bases", "bootstrap.cluster.x-k8s.io_kubeadmconfigs.yaml")
 	By("bootstrapping test environment")
 	testEnv = &envtest.Environment{
 		UseExistingCluster:    new(false),
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases"), clusterCRD, machineCRD},
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases"), clusterCRD, machineCRD, bootstrapCRD},
 		ErrorIfCRDPathMissing: true,
 	}
 

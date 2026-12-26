@@ -27,6 +27,13 @@ import (
 // Admission must restrict writes before this annotation can be trusted.
 const InstanceBindingAnnotation = "infrastructure.cluster.x-k8s.io/zstack-instance-binding"
 
+// MachineFinalizer and CreateJournalAnnotation fence the first platform write.
+// The journal contains no bootstrap data or credential material.
+const (
+	MachineFinalizer        = "infrastructure.cluster.x-k8s.io/zstackmachine"
+	CreateJournalAnnotation = "infrastructure.cluster.x-k8s.io/zstack-create-journal"
+)
+
 // MachineParameters contains only reusable inputs shared by machines and templates.
 // +kubebuilder:validation:XValidation:rule="has(self.offeringID) ? (!has(self.cpu) && !has(self.memoryBytes)) : (has(self.cpu) && has(self.memoryBytes))",message="provide either offeringID or both cpu and memoryBytes"
 type MachineParameters struct {

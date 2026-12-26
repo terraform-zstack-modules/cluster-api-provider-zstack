@@ -83,6 +83,18 @@ type BootstrapSource struct {
 	Now    func() time.Time
 }
 
+// CheckReference checks the authorized machine's CABPK chain before opening
+// a cloud session. This never grants delivery permission. WithBootstrap must
+// repeat the read with live channel capabilities at submission.
+func (s BootstrapSource) CheckReference(ctx context.Context, op c.Operation, key client.ObjectKey) error {
+	if s.Reader == nil || op.Check(op.Binding.Scope, c.Create) != c.NoFailure || key.Namespace != op.Binding.Scope.Namespace || !validName(key.Name) {
+		return ErrBootstrapOwner
+	}
+	_, data, err := s.read(ctx, op.Binding, key, corev1.MaxSecretSize)
+	clear(data)
+	return err
+}
+
 // WithBootstrap lends the adapter a copy of this Machine's raw value bytes.
 // Supply an operation from the protected binding and fresh channel capabilities.
 // The callback is synchronous and must not retain the material or log it.

@@ -88,8 +88,11 @@ var _ Sessions = (*identity.Pool)(nil)
 // Observer uses the same Authorize function as the pool. The first lookup
 // pins the expected scope, the pool independently rechecks it at dispatch.
 type Observer struct {
-	Authorize identity.Authorize
-	Sessions  Sessions
+	// CheckCluster validates the live owner before opening a session and
+	// binds all subsequent calls to the same administrator registration.
+	CheckCluster func(context.Context, *clusterv1.Cluster, *infrav1.ZStackCluster) (context.Context, error)
+	Authorize    identity.Authorize
+	Sessions     Sessions
 	// External verifies network reachability, certificate identity and the
 	// administrator's explicit authorization for an existing endpoint.
 	External func(context.Context, network.Key, clusterv1.APIEndpoint) c.Decision
@@ -118,6 +121,12 @@ func (o Observer) Observe(ctx context.Context, owner *clusterv1.Cluster, infra *
 	}
 	if o.Authorize == nil || o.Sessions == nil {
 		return Observation{Reason: "ConnectionNotConfigured"}
+	}
+	if o.CheckCluster != nil {
+		ctx, err = o.CheckCluster(ctx, owner, infra)
+		if err != nil || ctx == nil {
+			return Observation{Reason: "AccessDenied", Recheck: true}
+		}
 	}
 	req := identity.Request{Namespace: infra.Namespace, Platform: c.Platform(infra.Spec.Platform), Project: infra.Spec.Project,
 		NetworkID: infra.Spec.NetworkID, ConnectionSecret: types.NamespacedName{Namespace: infra.Namespace, Name: infra.Spec.ConnectionSecret}}
