@@ -55,31 +55,46 @@ type Reader struct {
 // Nodes returns one complete snapshot or no results. All errors are fixed
 // because even parser, TLS and API errors may contain confidential material.
 func (r Reader) Nodes(ctx context.Context, owner *clusterv1.Cluster, infra *infrav1.ZStackCluster) ([]corev1.Node, error) {
+	var nodes []corev1.Node
+	err := r.observe(ctx, owner, infra, func(ctx context.Context, api *workloadAPI) error {
+		var err error
+		nodes, err = api.list(ctx)
+		return err
+	})
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	return nodes, nil
+}
+
+func (r Reader) observe(ctx context.Context, owner *clusterv1.Cluster, infra *infrav1.ZStackCluster, read func(context.Context, *workloadAPI) error) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if owner == nil || infra == nil || r.Management == nil || r.Authorize == nil || r.Authorize(ctx, owner, infra) != nil {
-		return nil, ErrUnavailable
+		return ErrUnavailable
 	}
 	var cluster clusterv1.Cluster
 	var current infrav1.ZStackCluster
 	if !r.live(ctx, owner, &cluster) || !r.live(ctx, infra, &current) || r.Authorize(ctx, &cluster, &current) != nil || !linked(&cluster, &current) {
-		return nil, ErrUnavailable
+		return ErrUnavailable
 	}
 	data, err := r.credentials(ctx, &cluster)
 	if err != nil {
-		return nil, ErrUnavailable
+		return ErrUnavailable
 	}
 	defer clear(data)
 	endpoint := cluster.Spec.ControlPlaneEndpoint
 	cfg, err := clientTLS(data, cluster.Name, "https://"+endpoint.String())
 	if err != nil || r.Authorize(ctx, &cluster, &current) != nil {
-		return nil, ErrUnavailable
+		return ErrUnavailable
 	}
-	result, err := list(ctx, cfg, endpoint)
-	if err != nil || r.Authorize(ctx, &cluster, &current) != nil {
-		return nil, ErrUnavailable
+
+	api := newAPI(cfg, endpoint)
+	defer api.client.CloseIdleConnections()
+	if read(ctx, api) != nil || ctx.Err() != nil || r.Authorize(ctx, &cluster, &current) != nil {
+		return ErrUnavailable
 	}
-	return result, nil
+	return nil
 }
 
 func (r Reader) live(ctx context.Context, original, current client.Object) bool {
@@ -180,28 +195,47 @@ func clientTLS(data []byte, name, endpoint string) (*tls.Config, error) {
 	return &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, Certificates: []tls.Certificate{pair}}, nil
 }
 
-func list(ctx context.Context, cfg *tls.Config, endpoint clusterv1.APIEndpoint) ([]corev1.Node, error) {
-	const limit = 8 << 20
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+endpoint.String()+"/api/v1/nodes", nil)
-	if err != nil {
-		return nil, ErrUnavailable
-	}
-	req.Header.Set("Accept", "application/json")
+type workloadAPI struct {
+	origin string
+	client *http.Client
+}
+
+func newAPI(cfg *tls.Config, endpoint clusterv1.APIEndpoint) *workloadAPI {
 	// An explicit transport with nil Proxy ignores all proxy environment variables.
 	tr := &http.Transport{TLSClientConfig: cfg, DisableCompression: true, MaxResponseHeaderBytes: 1 << 16}
-	defer tr.CloseIdleConnections()
-	clientHTTP := http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := clientHTTP.Do(req)
+	return &workloadAPI{origin: "https://" + endpoint.String(), client: &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+}
+
+var errNotFound = errors.New("WorkloadObjectNotFound")
+
+func (api *workloadAPI) get(ctx context.Context, path string, out any) error {
+	const limit = 8 << 20
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, api.origin+path, nil)
 	if err != nil {
-		return nil, ErrUnavailable
+		return ErrUnavailable
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := api.client.Do(req)
+	if err != nil {
+		return ErrUnavailable
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusNotFound {
+		return errNotFound
+	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, ErrUnavailable
+		return ErrUnavailable
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil || len(data) > limit || json.Unmarshal(data, out) != nil {
+		return ErrUnavailable
+	}
+	return nil
+}
+
+func (api *workloadAPI) list(ctx context.Context) ([]corev1.Node, error) {
 	var nodes corev1.NodeList
-	if err != nil || len(data) > limit || json.Unmarshal(data, &nodes) != nil || nodes.APIVersion != "v1" || nodes.Kind != "NodeList" ||
+	if api.get(ctx, "/api/v1/nodes", &nodes) != nil || nodes.APIVersion != "v1" || nodes.Kind != "NodeList" ||
 		nodes.ResourceVersion == "" || nodes.Continue != "" || nodes.Items == nil || (nodes.RemainingItemCount != nil && *nodes.RemainingItemCount != 0) {
 		return nil, ErrUnavailable
 	}

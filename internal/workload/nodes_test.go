@@ -103,6 +103,16 @@ func issue(t *testing.T, ca *material, usage x509.ExtKeyUsage) material {
 
 func newFixture(t *testing.T, handler http.HandlerFunc) *fixture {
 	t.Helper()
+	return apiFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.RequestURI != "/api/v1/nodes" {
+			t.Error("unexpected request path")
+		}
+		handler(w, r)
+	})
+}
+
+func apiFixture(t *testing.T, handler http.HandlerFunc) *fixture {
+	t.Helper()
 	f := &fixture{scheme: runtime.NewScheme()}
 	if corev1.AddToScheme(f.scheme) != nil || clusterv1.AddToScheme(f.scheme) != nil || kcpv1.AddToScheme(f.scheme) != nil || infrav1.AddToScheme(f.scheme) != nil {
 		t.Fatal("test scheme")
@@ -112,7 +122,7 @@ func newFixture(t *testing.T, handler http.HandlerFunc) *fixture {
 	identity := issue(t, &ca, x509.ExtKeyUsageClientAuth)
 	listener := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.requests.Add(1)
-		if r.Method != http.MethodGet || r.RequestURI != "/api/v1/nodes" || r.Header.Get("Authorization") != "" || r.TLS == nil || len(r.TLS.VerifiedChains) == 0 {
+		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "" || r.TLS == nil || len(r.TLS.VerifiedChains) == 0 {
 			t.Error("unexpected workload request")
 		}
 		handler(w, r)
@@ -254,7 +264,7 @@ func TestUntrustedServer(t *testing.T) {
 	}
 	cfg.RootCAs = x509.NewCertPool()
 	cfg.RootCAs.AddCert(issue(t, nil, 0).cert)
-	if nodes, err := list(t.Context(), cfg, f.owner.Spec.ControlPlaneEndpoint); err != ErrUnavailable || nodes != nil || f.requests.Load() != 0 {
+	if nodes, err := newAPI(cfg, f.owner.Spec.ControlPlaneEndpoint).list(t.Context()); err != ErrUnavailable || nodes != nil || f.requests.Load() != 0 {
 		t.Fatal("foreign server trusted")
 	}
 }
