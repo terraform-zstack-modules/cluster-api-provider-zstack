@@ -195,6 +195,22 @@ func checkMachine(t *testing.T, user, controller, lookalike client.Client) {
 	forbidden(t, user.Update(ctx, obj))
 	forbidden(t, lookalike.Update(ctx, obj))
 	g.Expect(controller.Update(ctx, obj)).To(Succeed())
+	obj.Finalizers = []string{infrav1.MachineFinalizer}
+	forbidden(t, user.Update(ctx, obj))
+	obj.Annotations[infrav1.CreateJournalAnnotation] = "prepared"
+	forbidden(t, lookalike.Update(ctx, obj))
+	g.Expect(controller.Update(ctx, obj)).To(Succeed())
+	stripped := obj.DeepCopy()
+	stripped.Finalizers = nil
+	forbidden(t, user.Update(ctx, stripped))
+	forbidden(t, controller.Update(ctx, stripped))
+	stripped = obj.DeepCopy()
+	delete(stripped.Annotations, infrav1.CreateJournalAnnotation)
+	forbidden(t, user.Update(ctx, stripped))
+	forbidden(t, controller.Update(ctx, stripped))
+	obj.Annotations[infrav1.CreateJournalAnnotation] = "claimed"
+	forbidden(t, user.Update(ctx, obj))
+	g.Expect(controller.Update(ctx, obj)).To(Succeed())
 	obj.Spec.ProviderID = "zstack://cloud/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	forbidden(t, user.Update(ctx, obj))
 	g.Expect(controller.Update(ctx, obj)).To(Succeed())

@@ -61,7 +61,6 @@ type testCompute struct {
 	calls          []string
 	creates        []c.Operation
 	invalidRequest bool
-	barrier        *sync.WaitGroup
 }
 
 func (s *testCompute) Revoke(context.Context) error { return nil }
@@ -77,13 +76,8 @@ func (s *testCompute) QueryTask(_ context.Context, _ c.Operation, id string) c.R
 func (s *testCompute) LookupVM(context.Context, c.Binding) ([]c.Instance, c.Reason) {
 	s.mu.Lock()
 	s.calls = append(s.calls, lookupCall)
-	items, reason, barrier := s.instances, s.readFailure, s.barrier
-	s.mu.Unlock()
-	if barrier != nil {
-		barrier.Done()
-		barrier.Wait()
-	}
-	return items, reason
+	defer s.mu.Unlock()
+	return s.instances, s.readFailure
 }
 func (s *testCompute) CreateVM(_ context.Context, req c.CreateRequest) c.Receipt {
 	s.mu.Lock()
@@ -100,6 +94,7 @@ func (s *testCompute) CreateVM(_ context.Context, req c.CreateRequest) c.Receipt
 // The test controller owns the CAS. Its patch deliberately changes the same
 // resourceVersion used by BindingStore's live pre-dispatch guard.
 type testJournal struct {
+	claimBarrier                 *sync.WaitGroup
 	mu                           sync.Mutex
 	api                          client.Client
 	record                       CreateRecord
@@ -116,6 +111,12 @@ func (j *testJournal) Load(context.Context, identity.BindingTarget) (CreateRecor
 	return j.record, nil
 }
 func (j *testJournal) CompareAndSwap(ctx context.Context, target identity.BindingTarget, before CreateRecord, next CreateState) (string, error) {
+	// Both callers must pass the live binding checks before the winner
+	// changes resourceVersion. This test targets the journal CAS itself.
+	if next == Claimed && j.claimBarrier != nil {
+		j.claimBarrier.Done()
+		j.claimBarrier.Wait()
+	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if before != j.record || (next == Rejected && j.lostReject) {
@@ -216,8 +217,8 @@ func (f *provisionFixture) visible() {
 
 func TestConcurrentProvision(t *testing.T) {
 	f, g := provisionSetup(t), NewWithT(t)
-	f.cloud.barrier = new(sync.WaitGroup)
-	f.cloud.barrier.Add(2)
+	f.journal.claimBarrier = new(sync.WaitGroup)
+	f.journal.claimBarrier.Add(2)
 	results := make(chan error, 2)
 	for range 2 {
 		p := f.service(t)

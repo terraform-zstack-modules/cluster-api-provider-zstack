@@ -269,3 +269,14 @@ func TestIssuerEvidence(t *testing.T) {
 	g.Expect(f.validity).To(Equal(ExpiryUnknown))
 	g.Expect(f.deliveries).To(Equal(1))
 }
+
+func TestCheckReference(t *testing.T) {
+	f, g := newBootstrapFixture(), NewWithT(t)
+	foreign := f.key
+	foreign.Namespace = "foreign"
+	g.Expect(f.source.CheckReference(t.Context(), f.op, foreign)).To(MatchError(ErrBootstrapOwner))
+	g.Expect(f.secretReads).To(BeZero())
+	g.Expect(f.source.CheckReference(t.Context(), f.op, f.key)).To(Succeed())
+	g.Expect(f.secretReads).To(Equal(1))
+	g.Expect(f.deliveries).To(BeZero())
+}

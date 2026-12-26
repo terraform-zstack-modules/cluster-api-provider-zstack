@@ -84,6 +84,9 @@ func (g guard) Handle(_ context.Context, req admission.Request) admission.Respon
 	if !validBinding(old.Metadata.Annotations, next.Metadata.Annotations, writer && clusterResource, infrav1.ClusterBindingAnnotation) {
 		return admission.Denied("cluster binding is controller-owned and immutable")
 	}
+	if !validMachineFence(old.Metadata, next.Metadata, writer && machine) {
+		return admission.Denied("machine finalizer and create journal are controller-owned")
+	}
 	if unsafeMetadata(next.Metadata) || !validApply(next.Metadata.Annotations, req.Resource.Resource) {
 		return admission.Denied("sensitive metadata is prohibited")
 	}
@@ -104,6 +107,21 @@ func (g guard) Handle(_ context.Context, req admission.Request) admission.Respon
 		}
 	}
 	return admission.Allowed("")
+}
+
+func validMachineFence(before, after metav1.ObjectMeta, writer bool) bool {
+	old, had := before.Annotations[infrav1.CreateJournalAnnotation]
+	next, has := after.Annotations[infrav1.CreateJournalAnnotation]
+	retained := slices.Contains(after.Finalizers, infrav1.MachineFinalizer)
+	if !writer {
+		return had == has && old == next && retained == slices.Contains(before.Finalizers, infrav1.MachineFinalizer)
+	}
+	// The journal must survive every update, even during deletion. Only release
+	// the finalizer during deletion, after the retirement controller's checks.
+	if had && !has || !retained && after.DeletionTimestamp == nil && slices.Contains(before.Finalizers, infrav1.MachineFinalizer) {
+		return false
+	}
+	return !has || (strings.TrimSpace(next) != "" && after.Annotations[infrav1.InstanceBindingAnnotation] != "" && (retained || after.DeletionTimestamp != nil))
 }
 
 func sameEndpoint(a, b *clusterv1.APIEndpoint) bool {
@@ -173,5 +191,6 @@ func validApply(annotations map[string]string, resource string) bool {
 	_, binding := obj.Metadata.Annotations[infrav1.InstanceBindingAnnotation]
 	_, clusterBinding := obj.Metadata.Annotations[infrav1.ClusterBindingAnnotation]
 	cluster, ok := spec.(*infrav1.ZStackClusterSpec)
-	return !nested && !binding && !clusterBinding && len(obj.Metadata.ManagedFields) == 0 && (!ok || cluster.ControlPlaneEndpoint == nil)
+	_, journal := obj.Metadata.Annotations[infrav1.CreateJournalAnnotation]
+	return !journal && !slices.Contains(obj.Metadata.Finalizers, infrav1.MachineFinalizer) && !nested && !binding && !clusterBinding && len(obj.Metadata.ManagedFields) == 0 && (!ok || cluster.ControlPlaneEndpoint == nil)
 }
