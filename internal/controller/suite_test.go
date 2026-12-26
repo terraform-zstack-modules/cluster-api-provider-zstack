@@ -71,10 +71,11 @@ var _ = BeforeSuite(func() {
 	module, err := exec.CommandContext(ctx, "go", "list", "-m", "-f", "{{.Dir}}", "sigs.k8s.io/cluster-api").Output()
 	Expect(err).NotTo(HaveOccurred())
 	clusterCRD := filepath.Join(strings.TrimSpace(string(module)), "core", "config", "crd", "bases", "cluster.x-k8s.io_clusters.yaml")
+	machineCRD := filepath.Join(filepath.Dir(clusterCRD), "cluster.x-k8s.io_machines.yaml")
 	By("bootstrapping test environment")
 	testEnv = &envtest.Environment{
 		UseExistingCluster:    new(false),
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases"), clusterCRD},
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases"), clusterCRD, machineCRD},
 		ErrorIfCRDPathMissing: true,
 	}
 
