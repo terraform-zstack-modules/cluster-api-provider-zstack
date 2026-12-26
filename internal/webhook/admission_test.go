@@ -136,7 +136,32 @@ func checkCluster(t *testing.T, user, controller client.Client) {
 	obj := &infrav1.ZStackCluster{ObjectMeta: meta("demo"), Spec: infrav1.ZStackClusterSpec{
 		Platform: infrav1.PlatformCloud, Project: "project-a", ConnectionSecret: "cloud-a", NetworkID: "network-a", EndpointPolicy: infrav1.EndpointManaged,
 	}}
+	obj.Annotations = map[string]string{infrav1.ClusterBindingAnnotation: sentinel}
+	forbidden(t, user.Create(ctx, obj))
+	obj.Annotations = nil
 	g.Expect(user.Create(ctx, obj)).To(Succeed())
+	obj.Finalizers = []string{infrav1.ClusterFinalizer}
+	forbidden(t, user.Update(ctx, obj))
+	g.Expect(controller.Update(ctx, obj)).To(Succeed())
+	stripped := obj.DeepCopy()
+	stripped.Finalizers = nil
+	forbidden(t, user.Update(ctx, stripped))
+	obj.Finalizers = append(obj.Finalizers, "example.test/foreign")
+	g.Expect(user.Update(ctx, obj)).To(Succeed())
+	obj.Finalizers = []string{infrav1.ClusterFinalizer}
+	g.Expect(user.Update(ctx, obj)).To(Succeed())
+	obj.Finalizers = nil
+	g.Expect(controller.Update(ctx, obj)).To(Succeed())
+	obj.Annotations = map[string]string{infrav1.ClusterBindingAnnotation: "cluster-a"}
+	forbidden(t, user.Update(ctx, obj))
+	g.Expect(controller.Update(ctx, obj)).To(Succeed())
+	altered := obj.DeepCopy()
+	altered.Annotations[infrav1.ClusterBindingAnnotation] = sentinel
+	forbidden(t, user.Update(ctx, altered))
+	forbidden(t, controller.Update(ctx, altered))
+	delete(altered.Annotations, infrav1.ClusterBindingAnnotation)
+	forbidden(t, user.Update(ctx, altered))
+	forbidden(t, controller.Update(ctx, altered))
 	initial := obj.DeepCopy()
 	g.Expect(user.Update(ctx, obj)).To(Succeed())
 	g.Expect(obj.Spec).To(Equal(initial.Spec))
@@ -213,7 +238,7 @@ func checkTemplate(t *testing.T, user client.Client) {
 		changed.Annotations[corev1.LastAppliedConfigAnnotation] = strings.Replace(string(raw), `"imageID":`, `"`+key+`":"`+sentinel+`","imageID":`, 1)
 		forbidden(t, user.Update(ctx, changed))
 	}
-	for _, hidden := range []string{infrav1.InstanceBindingAnnotation, "example.com/credentials", corev1.LastAppliedConfigAnnotation} {
+	for _, hidden := range []string{infrav1.ClusterBindingAnnotation, infrav1.InstanceBindingAnnotation, "example.com/credentials", corev1.LastAppliedConfigAnnotation} {
 		changed := obj.DeepCopy()
 		input := before.DeepCopy()
 		input.ObjectMeta = meta("workers")
