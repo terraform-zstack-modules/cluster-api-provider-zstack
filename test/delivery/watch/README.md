@@ -9,7 +9,7 @@
 | 范围 | 权限 |
 | --- | --- |
 | 管理集群 | get kube-system Namespace，create authentication.k8s.io SelfSubjectReview |
-| 目标命名空间 | get Cluster、ZStackCluster、KubeadmControlPlane、MachineDeployment、MachineSet、Machine 和 ZStackMachine，list Machine |
+| 目标命名空间 | get Cluster、ZStackCluster、KubeadmControlPlane、MachineDeployment、MachineSet、Machine 和 ZStackMachine，list Machine 和 ZStackMachine。后者用于核对唯一的首台控制平面创建意图 |
 | 同一命名空间的指定 Secret | get 已登记的连接与 CA、KCP 创建的目标集群 kubeconfig。按 resourceNames 限定，禁止 list、watch Secret |
 | Cloud | 模块使用既有连接和原有能力检查，按受保护绑定精确读取 VM、项目归属和标签。查询端不发起供应、销毁或网络变更。退出前注销本轮会话 |
 | 业务集群 | 经 KCP 凭据执行[既有只读检查](../../integration/readiness/README.md)的固定 GET 请求，无需探针命名空间写权限 |
