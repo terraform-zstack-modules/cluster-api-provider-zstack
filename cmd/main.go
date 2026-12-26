@@ -37,6 +37,7 @@ import (
 
 	infrastructurev1alpha1 "github.com/terraform-zstack-modules/cluster-api-provider-zstack/api/v1alpha1"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/controller"
+	infradmission "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/webhook"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -75,7 +76,7 @@ func main() {
 	flag.StringVar(&webhookCertName, "webhook-cert-name", "tls.crt", "The name of the webhook certificate file.")
 	flag.StringVar(&webhookCertKey, "webhook-cert-key", "tls.key", "The name of the webhook key file.")
 	flag.IntVar(&webhookPort, "webhook-port", 9443, "Port the webhook server listens on. "+
-		"Defaults to 9443. Set -1 to disable the webhook server.")
+		"Defaults to 9443.")
 	flag.StringVar(&metricsCertPath, "metrics-cert-path", "",
 		"The directory that contains the metrics server certificate.")
 	flag.StringVar(&metricsCertName, "metrics-cert-name", "tls.crt", "The name of the metrics server certificate file.")
@@ -121,6 +122,10 @@ func main() {
 		webhookServerOptions.KeyName = webhookCertKey
 	}
 
+	if webhookPort < 1 || webhookPort > 65535 {
+		setupLog.Error(nil, "A valid webhook port is required")
+		os.Exit(1)
+	}
 	webhookServer := webhook.NewServer(webhookServerOptions)
 
 	// Metrics endpoint is enabled in 'config/default/kustomization.yaml'. The Metrics options configure the server.
@@ -196,13 +201,19 @@ func main() {
 		setupLog.Error(err, "Failed to create controller", "controller", "zstackmachine")
 		os.Exit(1)
 	}
+	if err := infradmission.Register(
+		mgr.GetWebhookServer(), os.Getenv("POD_NAMESPACE"), os.Getenv("POD_SERVICE_ACCOUNT"),
+	); err != nil {
+		setupLog.Error(err, "Failed to register admission")
+		os.Exit(1)
+	}
 	// +kubebuilder:scaffold:builder
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "Failed to set up health check")
 		os.Exit(1)
 	}
-	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+	if err := mgr.AddReadyzCheck("webhook", webhookServer.StartedChecker()); err != nil {
 		setupLog.Error(err, "Failed to set up ready check")
 		os.Exit(1)
 	}
