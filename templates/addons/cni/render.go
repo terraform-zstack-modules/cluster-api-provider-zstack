@@ -51,12 +51,23 @@ var (
 	ErrNetwork   = errors.New("CNINetworkConflict")
 )
 
-type image struct{ Name, Manifest, Config string }
-type artifact struct{ Version, Source, SHA256 string }
-type materials struct {
-	Architecture, Kubernetes string
-	Images                   []image
-	Materials                map[string]artifact
+type Image struct {
+	Name     string `json:"name"`
+	Manifest string `json:"manifest"`
+	Config   string `json:"config"`
+}
+type Artifact struct {
+	Version string `json:"version"`
+	Source  string `json:"source"`
+	SHA256  string `json:"sha256"`
+}
+
+// Inventory is the CNI projection of the release's offline runtime lock.
+type Inventory struct {
+	Architecture string              `json:"architecture"`
+	Kubernetes   string              `json:"kubernetes"`
+	Images       []Image             `json:"images"`
+	Materials    map[string]Artifact `json:"materials"`
 }
 
 // Target must come from the approved workload plan and underlay measurements.
@@ -77,7 +88,7 @@ type Target struct {
 func digest(raw []byte) string { return fmt.Sprintf("%x", sha256.Sum256(raw)) }
 
 func verifyLock(runtimeLock []byte) error {
-	var pinned, runtime materials
+	var pinned, runtime Inventory
 	if digest(lock) != lockHash || json.Unmarshal(lock, &pinned) != nil || json.Unmarshal(runtimeLock, &runtime) != nil {
 		return ErrMaterials
 	}
@@ -106,8 +117,13 @@ func verifyLock(runtimeLock []byte) error {
 	return nil
 }
 
-func (t Target) check() error {
-	if t.SystemUID == "" || t.Routes == nil || !t.UDP4789Verified || t.MeasuredPathMTU > 65535 ||
+// ValidatePlan checks offline material and network evidence before a live
+// workload UID exists. Only Render can bind the manifest to a workload.
+func (t Target) ValidatePlan(runtimeLock []byte) error {
+	if err := verifyLock(runtimeLock); err != nil {
+		return err
+	}
+	if t.Routes == nil || !t.UDP4789Verified || t.MeasuredPathMTU > 65535 ||
 		t.MTU < 1280 || t.MTU != t.MeasuredPathMTU-50 {
 		return ErrNetwork
 	}
@@ -132,10 +148,10 @@ func (t Target) check() error {
 // Render checks the node release inventory and the original bytes before
 // applying deterministic substitutions to this one pinned upstream release.
 func Render(t Target, runtimeLock []byte) ([]unstructured.Unstructured, error) {
-	if err := verifyLock(runtimeLock); err != nil {
-		return nil, err
+	if t.SystemUID == "" {
+		return nil, ErrNetwork
 	}
-	if err := t.check(); err != nil {
+	if err := t.ValidatePlan(runtimeLock); err != nil {
 		return nil, err
 	}
 	text := strings.NewReplacer(

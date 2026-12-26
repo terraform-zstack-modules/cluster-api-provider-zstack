@@ -27,132 +27,21 @@ import (
 	"testing"
 
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/contracts"
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/delivery"
 )
 
-// Test projections of the producer, signed-off evidence and platform records.
-// This package has no runtime registry, credential provider or platform adapter.
-type key struct {
-	contracts.Scope
-	Architecture, Version string
-}
+type artifact = delivery.Artifact
+type catalog delivery.Catalog
+type profile = delivery.Profile
+type mapping = delivery.Mapping
+type entry = delivery.Entry
+type rejection = delivery.Rejection
 
-type mapping struct {
-	key
-	ConnectionSecret, ImageID, SourceDigest string
-	Visible                                 bool
-}
-
-type entry struct {
-	mapping
-	DisplayName, RoleReportDigest, State string
-}
-
-type artifact struct {
-	Synthetic  bool
-	BuildInput struct {
-		OS, Source, Revision, SourceDigest                           string
-		Architecture, Kubernetes, LockDigest, OfflineImageListDigest string
-		Firmware, Disk, NIC, Bootstrap, LocalDatasource              string
-
-		Dependencies map[string]struct{ Source, Digest, Version string }
+func (c catalog) resolve(a artifact, target profile) (mapping, *rejection) {
+	if !a.Synthetic || !c.Synthetic {
+		return mapping{}, &rejection{Field: "/synthetic", Remedy: "Use synthetic fixtures only"}
 	}
-	BuildOutput struct {
-		Version, FileDigest, LockDigest, SourceRevision, Format string
-		IdentityClean, OfflineInitAndJoin                       bool
-		CompressedBytes, VirtualBytes                           int64
-	}
-	Roles          map[string]struct{ Version, FileDigest string }
-	PlatformImport mapping
-}
-
-type approval struct {
-	Version, Kubernetes, Architecture, SourceRevision, LockDigest, FileDigest, RoleReportDigest string
-}
-
-type catalog struct {
-	Synthetic bool
-	Approval  approval
-	Imports   []entry
-}
-
-type profile struct {
-	contracts.Scope
-	ConnectionSecret, NodeVersion, ImageID string
-}
-
-type rejection struct{ Field, Remedy string }
-
-var hashPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
-
-func dependencies(a artifact) *rejection {
-	in := a.BuildInput
-	required := []string{"kernel", "cloud-init", "containerd", "runc", "kubeadm", "kubelet", "calico"}
-	for _, name := range required {
-		dep, ok := in.Dependencies[name]
-		path := "/buildInput/dependencies/" + name
-		if !ok || strings.TrimSpace(dep.Version) == "" {
-			return &rejection{path, "Restore the pinned dependency"}
-		}
-		if strings.TrimSpace(dep.Source) == "" {
-			return &rejection{path + "/source", "Supply the upstream source"}
-		}
-		if !hashPattern.MatchString(dep.Digest) {
-			return &rejection{path + "/digest", "Verify the package checksum"}
-		}
-		if (name == "kubeadm" || name == "kubelet") && dep.Version != in.Kubernetes {
-			return &rejection{path + "/version", "Match the Kubernetes patch version"}
-		}
-	}
-	if len(in.Dependencies) != len(required) {
-		return &rejection{"/buildInput/dependencies", "Review unexpected dependencies and approve a new lock"}
-	}
-	return nil
-}
-
-func verify(a artifact, p approval) *rejection {
-	in, out := a.BuildInput, a.BuildOutput
-	for _, check := range []struct {
-		ok    bool
-		field string
-	}{
-		{a.Synthetic, "/synthetic"},
-		{in.OS == "Ubuntu 24.04 LTS", "/buildInput/os"},
-		{in.Firmware == "BIOS", "/buildInput/firmware"},
-		{in.Disk == "VirtIO", "/buildInput/disk"},
-		{in.NIC == "VirtIO", "/buildInput/nic"},
-		{in.Bootstrap == "cloud-init", "/buildInput/bootstrap"},
-		{in.LocalDatasource == "NoCloud", "/buildInput/localDatasource"},
-		{strings.TrimSpace(in.Source) != "", "/buildInput/source"},
-		{strings.TrimSpace(in.Revision) != "", "/buildInput/revision"},
-		{hashPattern.MatchString(in.SourceDigest), "/buildInput/sourceDigest"},
-		{hashPattern.MatchString(in.OfflineImageListDigest), "/buildInput/offlineImageListDigest"},
-		{in.Kubernetes == p.Kubernetes && p.Kubernetes == "v1.37.4", "/buildInput/kubernetes"},
-		{in.Architecture == p.Architecture && p.Architecture == "x86_64", "/buildInput/architecture"},
-		{hashPattern.MatchString(p.LockDigest) && in.LockDigest == p.LockDigest, "/buildInput/lockDigest"},
-		{out.LockDigest == p.LockDigest, "/buildOutput/lockDigest"},
-		{out.Version == p.Version && strings.TrimSpace(p.Version) != "", "/buildOutput/version"},
-		{out.SourceRevision == p.SourceRevision && strings.TrimSpace(p.SourceRevision) != "", "/buildOutput/sourceRevision"},
-		{hashPattern.MatchString(p.FileDigest) && out.FileDigest == p.FileDigest, "/buildOutput/fileDigest"},
-		{out.Format == "qcow2", "/buildOutput/format"},
-		{out.VirtualBytes > 0, "/buildOutput/virtualBytes"},
-		{out.CompressedBytes > 0, "/buildOutput/compressedBytes"},
-		{out.IdentityClean, "/buildOutput/identityClean"},
-		{out.OfflineInitAndJoin, "/buildOutput/offlineInitAndJoin"},
-		{hashPattern.MatchString(p.RoleReportDigest), "/approval/roleReportDigest"},
-	} {
-		if !check.ok {
-			return &rejection{check.field, "Reconcile with verified build and role evidence"}
-		}
-	}
-	for _, role := range []string{"init", "join"} {
-		if a.Roles[role].Version != p.Version {
-			return &rejection{"/roles/" + role + "/version", "Retest both roles on the same release"}
-		}
-		if a.Roles[role].FileDigest != p.FileDigest {
-			return &rejection{"/roles/" + role + "/fileDigest", "Retest both roles on the same disk"}
-		}
-	}
-	return dependencies(a)
+	return delivery.Catalog(c).Resolve(a, target)
 }
 
 const (
@@ -167,91 +56,6 @@ const (
 	report          = imports + "/roleReportDigest"
 	cloud           = "cloud"
 )
-
-// Use an independently approved target ID solely for field-level diagnostics.
-// A record in another scope can never be returned, even if its ID matches.
-func (c catalog) mismatch(want key, id string) *rejection {
-	for _, row := range c.Imports {
-		if row.ImageID != id || id == "" {
-			continue
-		}
-		for _, part := range []struct {
-			same  bool
-			field string
-		}{
-			{row.Platform == want.Platform, platformField},
-			{row.Namespace == want.Namespace, namespaceField},
-			{row.ConnectionID == want.ConnectionID, connectionField},
-			{row.Project == want.Project, projectField},
-			{row.Architecture == want.Architecture, "architecture"},
-			{row.Version == want.Version, "version"},
-		} {
-			if !part.same {
-				return &rejection{imports + "/" + part.field, "Recheck the registered import key"}
-			}
-		}
-	}
-	return &rejection{imports, "Register this exact scope and version"}
-}
-
-func (c catalog) resolve(a artifact, target profile) (mapping, *rejection) {
-	p := c.Approval
-	if !c.Synthetic {
-		return mapping{}, &rejection{"/synthetic", "Use synthetic fixtures only"}
-	}
-	if err := verify(a, p); err != nil {
-		return mapping{}, err
-	}
-	if target.Platform != contracts.Cloud && target.Platform != contracts.ZSvirt {
-		return mapping{}, &rejection{imports + "/platform", "Select a recognized platform"}
-	}
-	if strings.TrimSpace(target.Namespace) == "" {
-		return mapping{}, &rejection{imports + "/namespace", "Check the authorized namespace"}
-	}
-	if strings.TrimSpace(target.Project) == "" {
-		return mapping{}, &rejection{imports + "/project", "Check the authenticated project"}
-	}
-	if strings.TrimSpace(target.ConnectionID) == "" {
-		return mapping{}, &rejection{connection, "Restore the registered connection ID"}
-	}
-	want := key{target.Scope, p.Architecture, target.NodeVersion}
-	if want.Version != p.Version {
-		return mapping{}, &rejection{"/nodeRelease", "Select the approved release"}
-	}
-	var selected *entry
-	for i := range c.Imports {
-		row := &c.Imports[i]
-		if row.key != want {
-			continue
-		}
-		if selected != nil {
-			return mapping{}, &rejection{imports, "Resolve conflicting records for this scope"}
-		}
-		selected = row
-	}
-	if selected == nil {
-		return mapping{}, c.mismatch(want, target.ImageID)
-	}
-	return match(*selected, target, p)
-}
-
-func match(row entry, target profile, p approval) (mapping, *rejection) {
-	switch {
-	case row.ConnectionSecret != target.ConnectionSecret || strings.TrimSpace(row.ConnectionSecret) == "":
-		return mapping{}, &rejection{imports + "/connectionSecret", "Recheck the namespace-local reference"}
-	case row.SourceDigest != p.FileDigest:
-		return mapping{}, &rejection{imports + "/sourceDigest", "Verify the original QCOW2 digest"}
-	case row.RoleReportDigest != p.RoleReportDigest:
-		return mapping{}, &rejection{report, "Supply role evidence bound to this disk"}
-	case strings.TrimSpace(row.ImageID) == "" || row.ImageID != target.ImageID:
-		return mapping{}, &rejection{image, "Reconcile the approved target ID with the import"}
-	case !row.Visible:
-		return mapping{}, &rejection{imports + "/visible", "Refresh project visibility"}
-	case row.State != "Ready":
-		return mapping{}, &rejection{imports + "/state", "Verify current availability"}
-	}
-	return row.mapping, nil
-}
 
 func read[T any](t *testing.T, path string, strict bool) T {
 	t.Helper()
@@ -285,7 +89,8 @@ func examples(t *testing.T) (artifact, catalog, map[string]profile) {
 		Synthetic bool
 		Profiles  map[string]profile
 	}](t, "../../fixtures/connection/policy.json", false)
-	if !policy.Synthetic || len(c.Imports) != 2 || a.PlatformImport != c.Imports[0].mapping ||
+	if !policy.Synthetic || !a.Synthetic || !c.Synthetic || len(c.Imports) != 2 ||
+		a.PlatformImport != c.Imports[0].Mapping ||
 		c.Imports[0].DisplayName != c.Imports[1].DisplayName || c.Imports[0].ImageID == c.Imports[1].ImageID {
 		t.Fatal("expected two distinct imports with the same display name")
 	}
@@ -310,7 +115,8 @@ func TestScope(t *testing.T) {
 		if len(calls) != 1 || calls[0].ImageID != target.ImageID {
 			t.Fatal("unexpected downstream preview")
 		}
-		if err != nil || got.Scope != target.Scope || got.ImageID != target.ImageID ||
+		if err != nil || got.Namespace != target.Namespace || got.ConnectionID != target.ConnectionID ||
+			got.Project != target.Project || got.Platform != target.Platform || got.ImageID != target.ImageID ||
 			got.SourceDigest != a.Roles["init"].FileDigest || got.SourceDigest != a.Roles["join"].FileDigest {
 			t.Fatalf("incorrect synthetic resolution for %s", name)
 		}
@@ -339,7 +145,9 @@ func TestIncompleteScope(t *testing.T) {
 		a, c, p := examples(t)
 		target := p[cloud]
 		tc.change(&target.Scope)
-		c.Imports[0].Scope = target.Scope
+		row := &c.Imports[0]
+		row.Platform, row.Namespace = target.Platform, target.Namespace
+		row.ConnectionID, row.Project = target.ConnectionID, target.Project
 		reject(t, c, a, target, imports+"/"+tc.field)
 	}
 }

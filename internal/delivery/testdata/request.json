@@ -1,0 +1,31 @@
+{
+  "namespace": "team-a",
+  "name": "demo",
+  "platform": "cloud",
+  "project": "project-a",
+  "connectionSecret": "cloud-a",
+  "kubernetesVersion": "v1.37.4",
+  "nodeRelease": "node-demo-1",
+  "network": {
+    "id": "11111111111111111111111111111111",
+    "nodeCIDR": "10.20.0.0/24",
+    "podCIDR": "10.32.0.0/16",
+    "serviceCIDR": "10.96.0.0/16",
+    "cni": "calico"
+  },
+  "endpoint": {
+    "mode": "firstControlPlane",
+    "host": "10.20.0.10",
+    "port": 6443
+  },
+  "controlPlane": {
+    "replicas": 1,
+    "offering": "33333333333333333333333333333333",
+    "rootDiskGiB": 40
+  },
+  "workers": {
+    "replicas": 2,
+    "offering": "44444444444444444444444444444444",
+    "rootDiskGiB": 40
+  }
+}

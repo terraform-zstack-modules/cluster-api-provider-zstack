@@ -54,7 +54,11 @@ type Reservation struct {
 type Resolve func(context.Context, Key) (Reservation, c.Reason)
 
 type Range struct {
-	NetworkID, CIDR, Start, End, Gateway string
+	NetworkID string `json:"networkID"`
+	CIDR      string `json:"cidr"`
+	Start     string `json:"start"`
+	End       string `json:"end"`
+	Gateway   string `json:"gateway"`
 }
 
 // Reader is deliberately read-only. The session must already have passed
@@ -113,7 +117,7 @@ func checkCIDRs(r Reservation) (netip.Prefix, Result) {
 func checkReservation(key Key, r Reservation) Result {
 	switch {
 	case r.Key != key || key.Scope.Platform != c.Cloud || key.Scope.ConnectionID == "" || key.Scope.Project == "" ||
-		key.Scope.Namespace == "" || key.ClusterUID == "" || key.NetworkID == "":
+		key.Scope.Namespace == "" || key.NetworkID == "":
 		return blocked(networkField, "ScopeMismatch", c.ScopeMismatch)
 	case strings.TrimSpace(r.ID) == "" || !r.Exclusive || !time.Now().Before(r.ValidUntil):
 		return blocked(hostField, "ReservationUnverified", c.PermissionUnknown)
@@ -157,19 +161,43 @@ func checkRanges(ranges []Range, key Key, node netip.Prefix, host netip.Addr) Re
 	return Result{}
 }
 
-// Preflight returns no publishable endpoint on any failure. Recheck requests
-// another read after backoff and never authorizes a VM write.
-func Preflight(ctx context.Context, reader Reader, key Key, r Reservation) Result {
+func address(key Key, r Reservation) (netip.Prefix, netip.Addr, Result) {
 	if issue := checkReservation(key, r); issue.Failure != c.NoFailure {
-		return issue
+		return netip.Prefix{}, netip.Addr{}, issue
 	}
 	node, issue := checkCIDRs(r)
 	if issue.Failure != c.NoFailure {
-		return issue
+		return netip.Prefix{}, netip.Addr{}, issue
 	}
 	host, err := netip.ParseAddr(r.Endpoint.Host)
 	if err != nil || !host.Is4() || !host.IsGlobalUnicast() || !node.Contains(host) || host == node.Addr() || !node.Contains(host.Next()) {
-		return blocked(hostField, "EndpointOutsideNetwork", c.InvalidRequest)
+		return netip.Prefix{}, netip.Addr{}, blocked(hostField, "EndpointOutsideNetwork", c.InvalidRequest)
+	}
+	return node, host, Result{}
+}
+
+// ValidatePlan checks a pre-creation reservation against approved ranges. It
+// cannot prove current availability or publish a live endpoint.
+func ValidatePlan(r Reservation, ranges []Range) Result {
+	node, host, issue := address(r.Key, r)
+	if issue.Failure != c.NoFailure {
+		return issue
+	}
+	if issue = checkRanges(ranges, r.Key, node, host); issue.Failure != c.NoFailure {
+		return issue
+	}
+	return Result{ReservationID: r.ID}
+}
+
+// Preflight returns no publishable endpoint on any failure. Recheck requests
+// another read after backoff and never authorizes a VM write.
+func Preflight(ctx context.Context, reader Reader, key Key, r Reservation) Result {
+	if key.ClusterUID == "" {
+		return blocked(networkField, "ScopeMismatch", c.ScopeMismatch)
+	}
+	node, host, issue := address(key, r)
+	if issue.Failure != c.NoFailure {
+		return issue
 	}
 	if reader == nil {
 		return blocked(networkField, "NetworkUnverified", c.Unsupported)
