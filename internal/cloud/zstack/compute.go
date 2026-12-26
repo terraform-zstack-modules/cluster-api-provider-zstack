@@ -18,7 +18,6 @@ package zstack
 
 import (
 	"context"
-	"encoding/base64"
 	"math"
 	"net/http"
 	"net/netip"
@@ -101,7 +100,7 @@ func (s *session) createVM(ctx context.Context, r c.CreateRequest, reservation *
 	size := r.RootDiskGiB << 30
 	p := param.CreateVmInstanceParam{
 		BaseParam: param.BaseParam{
-			SystemTags: []string{"userdata::" + base64.StdEncoding.EncodeToString(r.Bootstrap.Bytes())},
+			SystemTags: []string{userDataTag(r.Bootstrap)},
 			UserTags:   []string{marker(b)},
 		},
 		Params: param.CreateVmInstanceParamDetail{
