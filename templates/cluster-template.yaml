@@ -1,0 +1,145 @@
+apiVersion: cluster.x-k8s.io/v1beta2
+kind: Cluster
+metadata:
+  name: "${CLUSTER_NAME}"
+  namespace: "${NAMESPACE}"
+spec:
+  clusterNetwork:
+    pods:
+      cidrBlocks: ["${POD_CIDR}"]
+    services:
+      cidrBlocks: ["${SERVICE_CIDR}"]
+  infrastructureRef:
+    apiGroup: infrastructure.cluster.x-k8s.io
+    kind: ZStackCluster
+    name: "${CLUSTER_NAME}"
+  controlPlaneRef:
+    apiGroup: controlplane.cluster.x-k8s.io
+    kind: KubeadmControlPlane
+    name: "${CLUSTER_NAME}-cp"
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: ZStackCluster
+metadata:
+  name: "${CLUSTER_NAME}"
+  namespace: "${NAMESPACE}"
+spec:
+  platform: cloud
+  project: "${ZSTACK_PROJECT}"
+  connectionSecret: "${ZSTACK_CONNECTION_SECRET}"
+  networkID: "${ZSTACK_NETWORK_ID}"
+  endpointPolicy: managed
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: ZStackMachineTemplate
+metadata:
+  name: "${CLUSTER_NAME}-cp-${ZSTACK_NODE_RELEASE}"
+  namespace: "${NAMESPACE}"
+spec:
+  template:
+    spec:
+      imageID: "${ZSTACK_IMAGE_ID}"
+      networkID: "${ZSTACK_NETWORK_ID}"
+      offeringID: "${ZSTACK_CP_OFFERING}"
+      rootDiskGiB: ${ZSTACK_CP_DISK_GIB}
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: ZStackMachineTemplate
+metadata:
+  name: "${CLUSTER_NAME}-worker-${ZSTACK_NODE_RELEASE}"
+  namespace: "${NAMESPACE}"
+spec:
+  template:
+    spec:
+      imageID: "${ZSTACK_IMAGE_ID}"
+      networkID: "${ZSTACK_NETWORK_ID}"
+      offeringID: "${ZSTACK_WORKER_OFFERING}"
+      rootDiskGiB: ${ZSTACK_WORKER_DISK_GIB}
+---
+apiVersion: controlplane.cluster.x-k8s.io/v1beta2
+kind: KubeadmControlPlane
+metadata:
+  name: "${CLUSTER_NAME}-cp"
+  namespace: "${NAMESPACE}"
+spec:
+  replicas: ${CONTROL_PLANE_MACHINE_COUNT}
+  version: "${KUBERNETES_VERSION}"
+  machineTemplate:
+    spec:
+      infrastructureRef:
+        apiGroup: infrastructure.cluster.x-k8s.io
+        kind: ZStackMachineTemplate
+        name: "${CLUSTER_NAME}-cp-${ZSTACK_NODE_RELEASE}"
+  kubeadmConfigSpec:
+    format: cloud-config
+    clusterConfiguration:
+      apiServer:
+        certSANs: ["${ZSTACK_ENDPOINT_HOST}"]
+    preKubeadmCommands:
+      - test "$(cloud-id)" = "${ZSTACK_DATASOURCE}" && cloud-init query v1.instance_id | grep -Eq '^[0-9a-f]{32}$' || exit 1
+      - check-node-runtime || exit 1
+    initConfiguration:
+      nodeRegistration:
+        name: "node-{{ v1.instance_id }}"
+        criSocket: unix:///run/containerd/containerd.sock
+        imagePullPolicy: IfNotPresent
+        kubeletExtraArgs:
+          - name: provider-id
+            value: "zstack://cloud/{{ v1.instance_id }}"
+    joinConfiguration:
+      nodeRegistration:
+        name: "node-{{ v1.instance_id }}"
+        criSocket: unix:///run/containerd/containerd.sock
+        imagePullPolicy: IfNotPresent
+        kubeletExtraArgs:
+          - name: provider-id
+            value: "zstack://cloud/{{ v1.instance_id }}"
+---
+apiVersion: bootstrap.cluster.x-k8s.io/v1beta2
+kind: KubeadmConfigTemplate
+metadata:
+  name: "${CLUSTER_NAME}-join-${ZSTACK_NODE_RELEASE}"
+  namespace: "${NAMESPACE}"
+spec:
+  template:
+    spec:
+      format: cloud-config
+      preKubeadmCommands:
+        - test "$(cloud-id)" = "${ZSTACK_DATASOURCE}" && cloud-init query v1.instance_id | grep -Eq '^[0-9a-f]{32}$' || exit 1
+        - check-node-runtime || exit 1
+      joinConfiguration:
+        nodeRegistration:
+          name: "node-{{ v1.instance_id }}"
+          criSocket: unix:///run/containerd/containerd.sock
+          imagePullPolicy: IfNotPresent
+          kubeletExtraArgs:
+            - name: provider-id
+              value: "zstack://cloud/{{ v1.instance_id }}"
+---
+apiVersion: cluster.x-k8s.io/v1beta2
+kind: MachineDeployment
+metadata:
+  name: "${CLUSTER_NAME}-workers"
+  namespace: "${NAMESPACE}"
+spec:
+  clusterName: "${CLUSTER_NAME}"
+  replicas: ${WORKER_MACHINE_COUNT}
+  selector:
+    matchLabels:
+      cluster.x-k8s.io/deployment-name: "${CLUSTER_NAME}-workers"
+  template:
+    metadata:
+      labels:
+        cluster.x-k8s.io/deployment-name: "${CLUSTER_NAME}-workers"
+    spec:
+      clusterName: "${CLUSTER_NAME}"
+      version: "${KUBERNETES_VERSION}"
+      bootstrap:
+        configRef:
+          apiGroup: bootstrap.cluster.x-k8s.io
+          kind: KubeadmConfigTemplate
+          name: "${CLUSTER_NAME}-join-${ZSTACK_NODE_RELEASE}"
+      infrastructureRef:
+        apiGroup: infrastructure.cluster.x-k8s.io
+        kind: ZStackMachineTemplate
+        name: "${CLUSTER_NAME}-worker-${ZSTACK_NODE_RELEASE}"
