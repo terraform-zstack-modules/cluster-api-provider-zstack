@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 
 	admissionv1 "k8s.io/api/admission/v1"
@@ -76,8 +77,12 @@ func (g guard) Handle(_ context.Context, req admission.Request) admission.Respon
 		return admission.Denied("cannot verify infrastructure identity")
 	}
 	machine := req.Resource.Resource == "zstackmachines"
-	if !validBinding(old.Metadata.Annotations, next.Metadata.Annotations, writer && machine) {
+	clusterResource := req.Resource.Resource == "zstackclusters"
+	if !validBinding(old.Metadata.Annotations, next.Metadata.Annotations, writer && machine, infrav1.InstanceBindingAnnotation) {
 		return admission.Denied("instance binding is controller-owned and immutable")
+	}
+	if !validBinding(old.Metadata.Annotations, next.Metadata.Annotations, writer && clusterResource, infrav1.ClusterBindingAnnotation) {
+		return admission.Denied("cluster binding is controller-owned and immutable")
 	}
 	if unsafeMetadata(next.Metadata) || !validApply(next.Metadata.Annotations, req.Resource.Resource) {
 		return admission.Denied("sensitive metadata is prohibited")
@@ -85,7 +90,10 @@ func (g guard) Handle(_ context.Context, req admission.Request) admission.Respon
 	if machine && old.Spec.ProviderID != next.Spec.ProviderID && (!writer || old.Spec.ProviderID != "") {
 		return admission.Denied("spec.providerID is controller-owned and immutable once set")
 	}
-	if req.Resource.Resource == "zstackclusters" {
+	if clusterResource {
+		if !writer && slices.Contains(old.Metadata.Finalizers, infrav1.ClusterFinalizer) != slices.Contains(next.Metadata.Finalizers, infrav1.ClusterFinalizer) {
+			return admission.Denied("cluster finalizer is controller-owned")
+		}
 		// Credentials can rotate in place. A different reference could silently
 		// change the connection even when project and platform strings match.
 		if req.Operation == admissionv1.Update && old.Spec.ConnectionSecret != next.Spec.ConnectionSecret {
@@ -102,9 +110,9 @@ func sameEndpoint(a, b *clusterv1.APIEndpoint) bool {
 	return a == b || (a != nil && b != nil && *a == *b)
 }
 
-func validBinding(before, after map[string]string, authorized bool) bool {
-	old, had := before[infrav1.InstanceBindingAnnotation]
-	next, has := after[infrav1.InstanceBindingAnnotation]
+func validBinding(before, after map[string]string, authorized bool, key string) bool {
+	old, had := before[key]
+	next, has := after[key]
 	if had {
 		return has && old == next
 	}
@@ -163,6 +171,7 @@ func validApply(annotations map[string]string, resource string) bool {
 	}
 	_, nested := obj.Metadata.Annotations[corev1.LastAppliedConfigAnnotation]
 	_, binding := obj.Metadata.Annotations[infrav1.InstanceBindingAnnotation]
+	_, clusterBinding := obj.Metadata.Annotations[infrav1.ClusterBindingAnnotation]
 	cluster, ok := spec.(*infrav1.ZStackClusterSpec)
-	return !nested && !binding && len(obj.Metadata.ManagedFields) == 0 && (!ok || cluster.ControlPlaneEndpoint == nil)
+	return !nested && !binding && !clusterBinding && len(obj.Metadata.ManagedFields) == 0 && (!ok || cluster.ControlPlaneEndpoint == nil)
 }

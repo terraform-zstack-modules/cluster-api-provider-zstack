@@ -22,6 +22,14 @@ import (
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 )
 
+// ClusterFinalizer retains the infrastructure object until dependent machines
+// and any provider-owned endpoint have been accounted for.
+const ClusterFinalizer = "infrastructure.cluster.x-k8s.io/zstackcluster"
+
+// ClusterBindingAnnotation pins the authenticated scope and endpoint to the
+// owning Cluster UID. Only the provider can create this immutable record.
+const ClusterBindingAnnotation = "infrastructure.cluster.x-k8s.io/zstack-cluster-binding"
+
 // Platform selects the connection backend.
 // +kubebuilder:validation:Enum=cloud;zsvirt
 type Platform string
