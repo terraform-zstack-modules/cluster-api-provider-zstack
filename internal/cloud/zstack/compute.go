@@ -25,11 +25,13 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/zstackio/zstack-sdk-go-v2/pkg/param"
 	"github.com/zstackio/zstack-sdk-go-v2/pkg/view"
 
 	c "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/contracts"
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/network"
 )
 
 const (
@@ -84,6 +86,10 @@ func (s *session) jobID(location string) string {
 }
 
 func (s *session) CreateVM(ctx context.Context, r c.CreateRequest) c.Receipt {
+	return s.createVM(ctx, r, nil)
+}
+
+func (s *session) createVM(ctx context.Context, r c.CreateRequest, reservation *network.Reservation) c.Receipt {
 	if reason := s.caps.CheckCreate(r); reason != c.NoFailure {
 		return c.NewReceipt(c.Rejected, "", reason)
 	}
@@ -91,10 +97,6 @@ func (s *session) CreateVM(ctx context.Context, r c.CreateRequest) c.Receipt {
 	if !validBinding(b) || !uuid.MatchString(r.ImageID) || r.RootDiskGiB > math.MaxInt64>>30 ||
 		(r.OfferingID != "" && !uuid.MatchString(r.OfferingID)) {
 		return c.NewReceipt(c.Rejected, "", c.InvalidRequest)
-	}
-	// No verified atomic static-IP mechanism in the selected Cloud profile.
-	if r.FixedIP != "" {
-		return c.NewReceipt(c.Rejected, "", c.Unsupported)
 	}
 	size := r.RootDiskGiB << 30
 	p := param.CreateVmInstanceParam{
@@ -106,6 +108,13 @@ func (s *session) CreateVM(ctx context.Context, r c.CreateRequest) c.Receipt {
 			ResourceUuid: &b.VMUUID, Name: r.Name, ImageUuid: &r.ImageID,
 			L3NetworkUuids: []string{r.NetworkID}, RootDiskSize: &size,
 		},
+	}
+	if r.FixedIP != "" {
+		if reservation == nil || reservation.FirstCreate != r.Operation || r.FixedIP != reservation.Endpoint.Host ||
+			!time.Now().Before(reservation.ValidUntil) {
+			return c.NewReceipt(c.Rejected, "", c.PermissionUnknown)
+		}
+		p.SystemTags = append(p.SystemTags, "staticIp::"+r.NetworkID+"::"+r.FixedIP)
 	}
 	if r.OfferingID != "" {
 		p.Params.InstanceOfferingUuid = &r.OfferingID
