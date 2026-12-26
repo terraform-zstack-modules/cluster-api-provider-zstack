@@ -251,3 +251,10 @@ endef
 define gomodver
 $(shell go list -m -f '{{if .Replace}}{{.Replace.Version}}{{else}}{{.Version}}{{end}}' $(1) 2>/dev/null)
 endef
+
+##@ Offline distribution
+
+RELEASE_DIR ?= $(CURDIR)/bin/release/v0.1.0
+.PHONY: release
+release: ## Build and independently reproduce the offline Linux/amd64 bundle. Requires RUNTIME_LOCK.
+	PATH="$(LOCALBIN):$$PATH" python3 -B hack/release/bundle.py --output "$(RELEASE_DIR)" --runtime-lock "$(RUNTIME_LOCK)"
