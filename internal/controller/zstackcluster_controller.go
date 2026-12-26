@@ -47,11 +47,11 @@ type ZStackClusterReconciler struct {
 	Scheme    *runtime.Scheme
 	APIReader client.Reader
 	Observer  cluster.Observer
-	// A nil deletion handler cannot release resources or remove the finalizer.
-	DeleteCluster func(context.Context, *infrav1.ZStackCluster, *clusterv1.Cluster) (ctrl.Result, error)
+	Endpoints EndpointInventory
 }
 
 // +kubebuilder:rbac:groups=cluster.x-k8s.io,resources=clusters,verbs=get;list;watch
+// +kubebuilder:rbac:groups=cluster.x-k8s.io,resources=machines,verbs=list
 // +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=zstackclusters,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=zstackclusters/status,verbs=patch
 // +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=zstackclusters/finalizers,verbs=update
@@ -103,23 +103,29 @@ func (r *ZStackClusterReconciler) Reconcile(ctx context.Context, request ctrl.Re
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	ref := clusterOwner(infra)
-	if ref == nil || clusterPaused(infra) {
+	if clusterPaused(infra) {
 		return ctrl.Result{}, nil
+	}
+	if ref == nil {
+		return r.unknownOwner(ctx, infra)
 	}
 	owner := &clusterv1.Cluster{}
 	key := client.ObjectKey{Namespace: infra.Namespace, Name: ref.Name}
 	if err := r.reader().Get(ctx, key, owner); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		if client.IgnoreNotFound(err) == nil {
+			return r.unknownOwner(ctx, infra)
+		}
+		return ctrl.Result{}, err
 	}
 	targets := clusterRequests(ctx, owner)
-	if owner.UID != ref.UID || len(targets) != 1 || targets[0] != request || clusterPaused(owner) || (owner.Spec.Paused != nil && *owner.Spec.Paused) {
+	if clusterPaused(owner) || (owner.Spec.Paused != nil && *owner.Spec.Paused) {
 		return ctrl.Result{}, nil
 	}
+	if owner.UID != ref.UID || len(targets) != 1 || targets[0] != request {
+		return r.unknownOwner(ctx, infra)
+	}
 	if !infra.DeletionTimestamp.IsZero() {
-		if r.DeleteCluster != nil {
-			return r.DeleteCluster(ctx, infra, owner)
-		}
-		return ctrl.Result{}, nil
+		return r.deleteCluster(ctx, infra, owner)
 	}
 	if !owner.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, nil
