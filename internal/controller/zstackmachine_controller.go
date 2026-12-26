@@ -46,13 +46,14 @@ const machineKind = "Machine"
 // ZStackMachineReconciler never uses cached objects as write authority.
 type ZStackMachineReconciler struct {
 	client.Client
-	Scheme       *runtime.Scheme
-	APIReader    client.Reader
-	CheckMachine func(context.Context, *clusterv1.Cluster, *infrav1.ZStackCluster, *clusterv1.Machine, *infrav1.ZStackMachine) (context.Context, error)
-	Authorize    identity.Authorize
-	Sessions     *identity.Pool
-	Resolve      network.Resolve
-	Nodes        func(context.Context, *clusterv1.Cluster, *infrav1.ZStackCluster) ([]corev1.Node, error)
+	Scheme              *runtime.Scheme
+	APIReader           client.Reader
+	CheckMachine        func(context.Context, *clusterv1.Cluster, *infrav1.ZStackCluster, *clusterv1.Machine, *infrav1.ZStackMachine) (context.Context, error)
+	Authorize           identity.Authorize
+	AuthorizeRetirement func(context.Context, c.Binding) c.Decision
+	Sessions            *identity.Pool
+	Resolve             network.Resolve
+	Nodes               func(context.Context, *clusterv1.Cluster, *infrav1.ZStackCluster) ([]corev1.Node, error)
 }
 
 // +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=zstackmachines,verbs=get;list;watch;patch
@@ -71,8 +72,11 @@ func (r *ZStackMachineReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err := r.APIReader.Get(ctx, req.NamespacedName, &obj); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if clusterPaused(&obj) || obj.DeletionTimestamp != nil {
+	if clusterPaused(&obj) {
 		return ctrl.Result{}, nil
+	}
+	if obj.DeletionTimestamp != nil {
+		return r.deleteMachine(ctx, &obj)
 	}
 	parents, err := r.parents(ctx, &obj)
 	if err != nil {
@@ -132,7 +136,7 @@ func (r *ZStackMachineReconciler) parents(ctx context.Context, obj *infrav1.ZSta
 		return p, identity.ErrOwnerMismatch
 	}
 	for _, o := range []client.Object{&p.owner, &p.machine, &p.infra} {
-		if clusterPaused(o) || o.GetDeletionTimestamp() != nil {
+		if clusterPaused(o) || (obj.DeletionTimestamp == nil && o.GetDeletionTimestamp() != nil) {
 			return p, identity.ErrOwnerMismatch
 		}
 	}

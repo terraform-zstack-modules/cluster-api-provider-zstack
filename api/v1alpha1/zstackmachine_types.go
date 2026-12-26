@@ -34,6 +34,7 @@ const NodeUIDAnnotation = "infrastructure.cluster.x-k8s.io/zstack-node-uid"
 // MachineFinalizer and CreateJournalAnnotation fence the first platform write.
 // The journal contains no bootstrap data or credential material.
 const (
+	RetireClaimAnnotation   = "infrastructure.cluster.x-k8s.io/zstack-retire-claim"
 	MachineFinalizer        = "infrastructure.cluster.x-k8s.io/zstackmachine"
 	CreateJournalAnnotation = "infrastructure.cluster.x-k8s.io/zstack-create-journal"
 )

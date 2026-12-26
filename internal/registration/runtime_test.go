@@ -316,3 +316,40 @@ func TestConflictingRelease(t *testing.T) {
 		t.Fatal("ambiguous image import")
 	}
 }
+
+func TestRetirementRequiresCurrentPolicy(t *testing.T) {
+	const delayMode = "Delay"
+	f := newFixture(t)
+	f.machine.UID = "machine-a"
+	b := c.Binding{Scope: f.g.scope(), ClusterUID: f.g.ClusterUID, MachineUID: "machine-a", VMUUID: strings.Repeat("a", 32)}
+	f.write(t)
+	ctx, err := f.check(t.Context())
+	if err != nil || f.AuthorizeRetirement(ctx, b) != c.Denied {
+		t.Fatal("implicit recycle grant")
+	}
+	f.g.Retirement = recyclePolicy{Mode: delayMode, DedicatedRoot: true, RetentionVerified: true, NoManagedBackends: true}
+	f.write(t)
+	if f.AuthorizeRetirement(ctx, b) != c.Denied {
+		t.Fatal("old claim reused")
+	}
+	ctx, err = f.check(t.Context())
+	if err != nil || f.AuthorizeRetirement(ctx, b) != c.Allowed {
+		t.Fatal("missing explicit grant")
+	}
+	foreign := b
+	foreign.ClusterUID = "different"
+	if f.AuthorizeRetirement(ctx, foreign) != c.Denied {
+		t.Fatal("incorrect owner accepted")
+	}
+	for _, policy := range []recyclePolicy{{"Direct", true, true, true}, {delayMode, false, true, true}, {delayMode, true, false, true}, {delayMode, true, true, false}} {
+		f.g.Retirement = policy
+		f.write(t)
+		if f.AuthorizeRetirement(ctx, b) != c.Denied {
+			t.Fatal("revocation ignored")
+		}
+		fresh, err := f.check(t.Context())
+		if err != nil || f.AuthorizeRetirement(fresh, b) != c.Denied {
+			t.Fatal("incomplete recycle policy accepted")
+		}
+	}
+}

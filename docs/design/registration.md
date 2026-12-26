@@ -1,6 +1,6 @@
 # v0.1 Cloud 管理员登记
 
-管理器默认拒绝 Cloud 操作。此版本仅开放 `managed` 首控制平面预留地址，固定为 IPv4 和端口 6443。外部入口、其他平台及销毁授权尚未接入此配置。登记只授予选定集群使用指定连接和物料的权限，不能代替在线项目权限检查。
+管理器默认拒绝 Cloud 操作。此版本仅开放 `managed` 首控制平面预留地址，固定为 IPv4 和端口 6443。外部入口与其他平台尚未接入此配置。按策略回收 VM 需要管理员单独授权。登记只授予选定集群使用指定连接和物料的权限，不能代替在线项目权限检查。
 
 ## 配置与轮转
 
@@ -23,6 +23,28 @@
 
 文件中的证据是受信管理员对已核实事实的声明。管理器不下载镜像复算摘要，不根据用户声明自行签发证据。在线调用仍通过受限 TLS、精确账户、完整 API 类名和网络服务检查。首轮集群预检可在 Machine 创建前返回预留地址。真实建机须先在 Kubernetes 持久化机器绑定和首机意图，再核对唯一首机，避免凭 IP 或空查询认领。
 
+## Q6 回收授权
+
+默认不允许销毁 VM。管理员在该连接、项目和 Cloud 版本上独立核实以下事实后，才可在对应的 `grants[]` 项中加入以下配置。授权与该登记一同过期，轮转后按同一绑定重新核验。
+
+```json
+"retirement": {
+  "mode": "Delay",
+  "dedicatedRoot": true,
+  "retentionVerified": true,
+  "noManagedBackends": true
+}
+```
+
+- `mode` 只接受 `Delay`。必须已在平台配置并验证 VM 及根盘的延迟删除、保留期限和计费行为。控制器只提交普通 Permissive 销毁，不修改平台策略、不强制删除、不调用 Expunge。
+- `dedicatedRoot` 确认模板仅创建设备独占的系统盘，禁止替换根盘和并发挂盘。实际执行时核对 VM 及根盘均唯一归属本项目、VM 的受保护创建标记、单枚 Root 盘、对应镜像、VM 引用、Enabled 状态及显式非共享标记。额外磁盘、其他用户标签或保护和保留信号均阻止提交。
+- `retentionVerified` 要求管理员确认受管 VM 没有用户保留要求、外部数据依赖或禁止回收的保护策略，已验证用户数据、共享盘、镜像及网络的保留边界。平台必须在授权期内强制这些约束。无法证明时撤销授权。
+- `noManagedBackends` 确认本模式没有委托给 Provider 的负载均衡后端。Provider 不修改借用的首机预留地址、共享网络、外部入口、镜像或独立磁盘。存在待撤除成员时不得授权。
+
+CAPI 负责排空和删除次序。Machine 与基础设施对象均进入删除流程且 Machine 当前代报告 `Deleting=True`、`WaitingForInfrastructureDeletion` 后，控制器才处理该绑定。未投递或明确未执行的创建可以直接取消。创建曾被认领但结果未知时，即使平台暂时查无实例，也继续保留终结器。已存在的 Machine 身份和 NodeRef 不能与绑定冲突，同集群内的其他 Machine 不得声明相同身份或 NodeRef。删除不需要首机仍在线、业务 Node 或引导 Secret。
+
+删除提交前，控制器将操作、原始绑定和根盘 UUID 通过版本比较写入受保护注解并回读。认领后重启或回执丢失只回查，不重复提交。仅在独立回读同一受保护 VM 为 `Destroyed`、专属根盘为 `Deleted` 后释放本控制器的终结器。通过 `RetirementComplete` 条件和操作回执检查进度。凭据或授权失效时恢复原连接授权。如有归属冲突、保护信号、长期不可见或认领后未执行的可能，保留认领记录并由管理员按原 VM 和根盘核实平台审计。禁止以删除注解或强制移除终结器代替核实。
+
 ## 离线验证
 
-执行 `go test -count=1 ./internal/registration ./internal/services/cluster`。使用临时只读登记文件、合成对象和本地 TLS 替身验证拒绝、更新、权限映射及无首机预检。无需现场连接或真实凭据。
+执行 `go test -count=1 ./internal/registration ./internal/services/cluster ./internal/controller ./internal/services/vm ./internal/cloud/zstack ./internal/webhook`。控制器和准入测试需要设置对应的 `KUBEBUILDER_ASSETS`。使用临时只读登记文件、合成对象和本地 TLS 替身验证拒绝、更新、权限映射及无首机预检。无需现场连接或真实凭据。

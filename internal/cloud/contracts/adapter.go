@@ -211,3 +211,18 @@ type Compute interface {
 type Retirer interface {
 	RetireVM(ctx context.Context, op Operation) Receipt
 }
+
+// RecycleTarget is a single verified VM with its one dedicated root disk.
+// Unknown or incomplete inventories must not produce a target.
+type RecycleTarget struct {
+	Binding                 Binding
+	State                   InstanceState
+	RootVolumeUUID, ImageID string
+}
+
+// Recycler separates deletion inventory from creation-time IP reservations.
+// InspectRetirement never relies on the continued existence of the first host.
+type Recycler interface {
+	Retirer
+	InspectRetirement(context.Context, Binding) (RecycleTarget, Reason)
+}

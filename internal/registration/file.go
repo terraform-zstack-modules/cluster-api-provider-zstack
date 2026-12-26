@@ -43,25 +43,37 @@ type document struct {
 	Grants  []grant `json:"grants"`
 }
 
+type recyclePolicy struct {
+	Mode              string `json:"mode"`
+	DedicatedRoot     bool   `json:"dedicatedRoot"`
+	RetentionVerified bool   `json:"retentionVerified"`
+	NoManagedBackends bool   `json:"noManagedBackends"`
+}
+
+func (p recyclePolicy) allowed() bool {
+	return p.Mode == "Delay" && p.DedicatedRoot && p.RetentionVerified && p.NoManagedBackends
+}
+
 type grant struct {
-	Tenant            string      `json:"tenant"`
-	Namespace         string      `json:"namespace"`
-	ClusterName       string      `json:"clusterName"`
-	ClusterUID        string      `json:"clusterUID"`
-	InfrastructureUID string      `json:"infrastructureUID"`
-	ConnectionID      string      `json:"connectionID"`
-	Project           string      `json:"project"`
-	AccountUUID       string      `json:"accountUUID"`
-	Endpoint          string      `json:"endpoint"`
-	Credential        string      `json:"connectionSecret"`
-	CA                string      `json:"caSecret"`
-	NetworkID         string      `json:"networkID"`
-	ImageID           string      `json:"imageID"`
-	ControlPlane      shape       `json:"controlPlane"`
-	Worker            shape       `json:"worker"`
-	Reservation       reservation `json:"reservation"`
-	Evidence          evidence    `json:"evidence"`
-	ValidUntil        time.Time   `json:"validUntil"`
+	Retirement        recyclePolicy `json:"retirement"`
+	Tenant            string        `json:"tenant"`
+	Namespace         string        `json:"namespace"`
+	ClusterName       string        `json:"clusterName"`
+	ClusterUID        string        `json:"clusterUID"`
+	InfrastructureUID string        `json:"infrastructureUID"`
+	ConnectionID      string        `json:"connectionID"`
+	Project           string        `json:"project"`
+	AccountUUID       string        `json:"accountUUID"`
+	Endpoint          string        `json:"endpoint"`
+	Credential        string        `json:"connectionSecret"`
+	CA                string        `json:"caSecret"`
+	NetworkID         string        `json:"networkID"`
+	ImageID           string        `json:"imageID"`
+	ControlPlane      shape         `json:"controlPlane"`
+	Worker            shape         `json:"worker"`
+	Reservation       reservation   `json:"reservation"`
+	Evidence          evidence      `json:"evidence"`
+	ValidUntil        time.Time     `json:"validUntil"`
 }
 
 type shape struct {
