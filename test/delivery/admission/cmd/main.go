@@ -19,36 +19,17 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"net/http"
-	"net/netip"
 	"os"
-	"strings"
 	"time"
 
-	core "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/rest"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	strict "sigs.k8s.io/json"
 
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/delivery"
 )
-
-type target struct {
-	Server    string    `json:"server"`
-	CASHA256  string    `json:"caSHA256"`
-	SystemUID types.UID `json:"systemUID"`
-}
-
-var errRejected = errors.New("ManagementIdentityRejected")
 
 func main() {
 	if err := run(); err != nil {
@@ -76,7 +57,7 @@ func run() error {
 	token := flag.String("token-file", "", "short-lived management token")
 	apply := flag.Bool("apply", false, "create missing objects")
 	flag.Parse()
-	var t target
+	var t delivery.ManagementTarget
 	var r delivery.Request
 	var a delivery.Approvals
 	if !*apply || *receipt == "" || !read(*management, &t) {
@@ -94,9 +75,9 @@ func run() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	api, err := t.connect(ctx, *ca, *token)
+	api, err := t.Connect(ctx, *ca, *token)
 	if err != nil {
-		return errRejected
+		return err
 	}
 	result, err := delivery.Submit(ctx, api, r, a, data, *receipt)
 	if err != nil {
@@ -109,46 +90,6 @@ func run() error {
 		return errors.New("ReceiptOutputFailed")
 	}
 	return nil
-}
-
-func (t target) connect(ctx context.Context, ca, token string) (client.Client, error) {
-	address, err := netip.ParseAddrPort(strings.TrimPrefix(t.Server, "https://"))
-	if err != nil || t.Server != "https://"+address.String() || address.Port() != 6443 || !address.Addr().Is4() ||
-		!address.Addr().IsGlobalUnicast() && !address.Addr().IsLoopback() || t.SystemUID == "" {
-		return nil, errRejected
-	}
-	bundle, err := os.ReadFile(ca)
-	roots := x509.NewCertPool()
-	if err != nil || fmt.Sprintf("sha256:%x", sha256.Sum256(bundle)) != t.CASHA256 || !roots.AppendCertsFromPEM(bundle) {
-		return nil, errRejected
-	}
-	raw, err := os.ReadFile(token)
-	if err != nil {
-		return nil, errRejected
-	}
-	defer clear(raw)
-	bearer := strings.TrimSpace(string(raw))
-	if bearer == "" || strings.ContainsAny(bearer, " \t\r\n") {
-		return nil, errRejected
-	}
-	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}}
-	cfg := &rest.Config{Host: t.Server, BearerToken: bearer, Transport: transport, Timeout: 12 * time.Second,
-		WarningHandler: rest.NoWarnings{}}
-	hc, err := rest.HTTPClientFor(cfg)
-	if err != nil {
-		return nil, errRejected
-	}
-	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	api, err := client.New(cfg, client.Options{HTTPClient: hc})
-	if err != nil {
-		return nil, errRejected
-	}
-	var ns core.Namespace
-	if api.Get(ctx, client.ObjectKey{Name: metav1.NamespaceSystem}, &ns) != nil ||
-		ns.UID != t.SystemUID || ns.DeletionTimestamp != nil {
-		return nil, errRejected
-	}
-	return api, nil
 }
 
 // Report only known typed fields. Strict decoder messages and unknown keys

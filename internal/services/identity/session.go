@@ -21,6 +21,7 @@ import (
 	"errors"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -80,6 +81,7 @@ type slot struct {
 // identity. Revisions are opaque equality tokens. Never sort resource versions
 // or reuse a snapshot read before acquiring the per-identity lock.
 type Pool struct {
+	closed    atomic.Bool
 	reader    client.Reader
 	authorize Authorize
 	open      Open
@@ -100,6 +102,9 @@ func NewPool(reader client.Reader, authorize Authorize, open Open, timeout time.
 // must use the provided context and must not retain the client. Capture the
 // operation receipt separately so SDK errors cannot escape via this method.
 func (p *Pool) WithSession(ctx context.Context, req Request, dispatch func(context.Context, contracts.Compute)) error {
+	if p.closed.Load() {
+		return ErrAccessDenied
+	}
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 	reg, err := p.authorize.resolve(ctx, req)
@@ -117,6 +122,9 @@ func (p *Pool) WithSession(ctx context.Context, req Request, dispatch func(conte
 	}
 	if ctx.Err() != nil {
 		return ErrTimeout
+	}
+	if p.closed.Load() {
+		return ErrAccessDenied
 	}
 	// Authorization may have changed while this caller waited.
 	if err = p.confirm(ctx, req, reg); err != nil {
@@ -240,4 +248,26 @@ func validate(c contracts.Capabilities, reason contracts.Reason, scope contracts
 		return ErrBootstrapBlocked
 	}
 	return nil
+}
+
+// Close fences new checkouts, waits for each in-flight dispatch and revokes
+// the associated login. A failed close may be retried on this closed pool.
+func (p *Pool) Close(ctx context.Context) error {
+	p.closed.Store(true)
+	var result error
+	p.slots.Range(func(_, value any) bool {
+		s := value.(*slot)
+		select {
+		case s.lock <- struct{}{}:
+			if err := s.disable(ctx, nil); err != nil {
+				result = err
+			}
+			<-s.lock
+		case <-ctx.Done():
+			result = ErrRevocationPending
+			return false
+		}
+		return true
+	})
+	return result
 }
