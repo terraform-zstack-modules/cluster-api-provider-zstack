@@ -214,14 +214,15 @@ func main() {
 	}
 	nodes := workload.Reader{Management: mgr.GetAPIReader(), Authorize: store.AuthorizeWorkload}
 	if err := (&controller.ZStackMachineReconciler{
-		Nodes:        nodes.Nodes,
-		APIReader:    mgr.GetAPIReader(),
-		Authorize:    store.Authorize,
-		CheckMachine: store.CheckMachine,
-		Sessions:     sessions,
-		Resolve:      store.Resolve,
-		Client:       mgr.GetClient(),
-		Scheme:       mgr.GetScheme(),
+		Nodes:               nodes.Nodes,
+		APIReader:           mgr.GetAPIReader(),
+		Authorize:           store.Authorize,
+		CheckMachine:        store.CheckMachine,
+		AuthorizeRetirement: store.AuthorizeRetirement,
+		Sessions:            sessions,
+		Resolve:             store.Resolve,
+		Client:              mgr.GetClient(),
+		Scheme:              mgr.GetScheme(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "zstackmachine")
 		os.Exit(1)

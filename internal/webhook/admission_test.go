@@ -93,7 +93,7 @@ func TestAdmission(t *testing.T) {
 	role := &rbacv1.Role{ObjectMeta: meta("writers"), Rules: []rbacv1.PolicyRule{{
 		APIGroups: []string{infrav1.GroupVersion.Group},
 		Resources: []string{"zstackclusters", "zstackmachines", "zstackmachinetemplates", "zstackmachines/status"},
-		Verbs:     []string{"get", "create", "update", "patch"},
+		Verbs:     []string{"get", "create", "update", "patch", "delete"},
 	}}}
 	g.Expect(admin.Create(ctx, role)).To(Succeed())
 	binding := &rbacv1.RoleBinding{ObjectMeta: meta(role.Name),
@@ -242,6 +242,7 @@ func checkMachine(t *testing.T, user, controller, lookalike client.Client) {
 	g.Expect(changed.Annotations).To(Equal(obj.Annotations))
 	g.Expect(changed.Spec).To(Equal(obj.Spec))
 	g.Expect(changed.Status).To(Equal(obj.Status))
+	checkRetireClaim(t, user, controller, changed)
 }
 
 func checkTemplate(t *testing.T, user client.Client) {
@@ -308,4 +309,27 @@ func checkCertificate(t *testing.T, admin, user client.Client, name string) {
 	}, 15*time.Second).Should(BeTrue())
 	g.Expect(apierrors.IsInternalError(user.Create(ctx, obj))).To(BeTrue())
 	g.Expect(apierrors.IsNotFound(admin.Get(ctx, client.ObjectKeyFromObject(obj), machine()))).To(BeTrue())
+}
+
+func checkRetireClaim(t *testing.T, user, controller client.Client, obj *infrav1.ZStackMachine) {
+	ctx, g := t.Context(), NewWithT(t)
+	obj.Annotations[infrav1.RetireClaimAnnotation] = "retire"
+	forbidden(t, controller.Update(ctx, obj))
+	g.Expect(user.Delete(ctx, obj)).To(Succeed())
+	g.Expect(user.Get(ctx, client.ObjectKeyFromObject(obj), obj)).To(Succeed())
+	obj.Annotations[infrav1.RetireClaimAnnotation] = "retire"
+	forbidden(t, user.Update(ctx, obj))
+	g.Expect(controller.Update(ctx, obj)).To(Succeed())
+	changed := obj.DeepCopy()
+	changed.Annotations[infrav1.RetireClaimAnnotation] = "other"
+	forbidden(t, controller.Update(ctx, changed))
+	delete(changed.Annotations, infrav1.RetireClaimAnnotation)
+	forbidden(t, user.Update(ctx, changed))
+	forbidden(t, controller.Update(ctx, changed))
+	changed = obj.DeepCopy()
+	changed.Annotations[infrav1.CreateJournalAnnotation] = "prepared"
+	forbidden(t, controller.Update(ctx, changed))
+	obj.Finalizers = nil
+	forbidden(t, user.Update(ctx, obj))
+	g.Expect(controller.Update(ctx, obj)).To(Succeed())
 }

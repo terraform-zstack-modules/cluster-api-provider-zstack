@@ -104,7 +104,7 @@ func checkMachineLinks(want *clusterv1.Machine, id string, machines []clusterv1.
 			continue
 		}
 		if m.UID == want.UID {
-			found = m.Name == want.Name && m.Generation == want.Generation && m.DeletionTimestamp == nil && !clusterPaused(m) && m.Status.NodeRef == want.Status.NodeRef
+			found = m.Name == want.Name && m.Generation == want.Generation && (m.DeletionTimestamp == nil) == (want.DeletionTimestamp == nil) && !clusterPaused(m) && m.Status.NodeRef == want.Status.NodeRef
 			continue
 		}
 		if m.Spec.ProviderID == id || want.Status.NodeRef.IsDefined() && m.Status.NodeRef == want.Status.NodeRef {

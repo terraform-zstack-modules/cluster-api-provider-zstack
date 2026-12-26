@@ -30,6 +30,7 @@ import (
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/cluster"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/identity"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/network"
+	vmservice "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/vm"
 )
 
 // Store has no default tenant or backend. FirstCreate reads only Kubernetes
@@ -41,6 +42,7 @@ type Store struct {
 }
 
 type claimKey struct{}
+type machineKey struct{}
 
 func (s Store) current(ctx context.Context) (grant, error) {
 	old, ok := ctx.Value(claimKey{}).(grant)
@@ -110,7 +112,7 @@ func (s Store) CheckMachine(ctx context.Context, owner *clusterv1.Cluster, infra
 		m.Spec.Version != g.Evidence.Kubernetes || vm.Spec.MachineParameters != expected {
 		return nil, identity.ErrAccessDenied
 	}
-	return ctx, nil
+	return context.WithValue(ctx, machineKey{}, string(m.UID)), nil
 }
 
 func (s Store) Authorize(ctx context.Context, req identity.Request) (identity.Registration, error) {
@@ -168,5 +170,15 @@ func (s Store) Resolve(ctx context.Context, key network.Key) (network.Reservatio
 }
 
 func (s Store) Sessions() (*identity.Pool, error) {
-	return identity.NewPool(s.Reader, s.Authorize, zstack.NewNetworkOpen(s.profile, zstack.Retirement{}, s.Resolve), 30*time.Second)
+	return identity.NewPool(s.Reader, s.Authorize, zstack.NewNetworkOpen(s.profile, zstack.Retirement{Claim: vmservice.ClaimRetirement}, s.Resolve), 30*time.Second)
+}
+
+// AuthorizeRetirement is a separate Q6 decision, never inferred from a
+// successful permission query or the normal provisioning grant.
+func (s Store) AuthorizeRetirement(ctx context.Context, b c.Binding) c.Decision {
+	g, err := s.current(ctx)
+	if err != nil || !g.Retirement.allowed() || g.scope() != b.Scope || g.ClusterUID != b.ClusterUID || ctx.Value(machineKey{}) != b.MachineUID || b.MachineUID == "" || !uuid.MatchString(b.VMUUID) {
+		return c.Denied
+	}
+	return c.Allowed
 }

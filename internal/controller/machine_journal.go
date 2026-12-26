@@ -185,6 +185,10 @@ func FirstCreate(ctx context.Context, reader client.Reader, key network.Key, hos
 	var first c.Operation
 	for i := range list.Items {
 		obj := &list.Items[i]
+		// A foreign finalizer may retain an already released machine.
+		if obj.DeletionTimestamp != nil && !controllerutil.ContainsFinalizer(obj, infrav1.MachineFinalizer) {
+			continue
+		}
 		if _, found := obj.Annotations[infrav1.CreateJournalAnnotation]; !found {
 			continue
 		}

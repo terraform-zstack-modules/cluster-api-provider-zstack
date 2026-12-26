@@ -87,6 +87,9 @@ func (g guard) Handle(_ context.Context, req admission.Request) admission.Respon
 	if !validBinding(old.Metadata.Annotations, next.Metadata.Annotations, writer && machine, infrav1.NodeUIDAnnotation) {
 		return admission.Denied("node UID is controller-owned and immutable")
 	}
+	if !validRetireClaim(old.Metadata, next.Metadata, writer && machine) {
+		return admission.Denied("retirement claim is controller-owned and immutable")
+	}
 	if !validMachineFence(old.Metadata, next.Metadata, writer && machine) {
 		return admission.Denied("machine finalizer and create journal are controller-owned")
 	}
@@ -112,10 +115,19 @@ func (g guard) Handle(_ context.Context, req admission.Request) admission.Respon
 	return admission.Allowed("")
 }
 
+func validRetireClaim(before, after metav1.ObjectMeta, writer bool) bool {
+	canClaim := writer && before.DeletionTimestamp != nil && slices.Contains(before.Finalizers, infrav1.MachineFinalizer) &&
+		slices.Contains(after.Finalizers, infrav1.MachineFinalizer) && before.Annotations[infrav1.CreateJournalAnnotation] != ""
+	return validBinding(before.Annotations, after.Annotations, canClaim, infrav1.RetireClaimAnnotation)
+}
+
 func validMachineFence(before, after metav1.ObjectMeta, writer bool) bool {
 	old, had := before.Annotations[infrav1.CreateJournalAnnotation]
 	next, has := after.Annotations[infrav1.CreateJournalAnnotation]
 	retained := slices.Contains(after.Finalizers, infrav1.MachineFinalizer)
+	if before.DeletionTimestamp != nil && (old != next || had != has) {
+		return false
+	}
 	if !writer {
 		return had == has && old == next && retained == slices.Contains(before.Finalizers, infrav1.MachineFinalizer)
 	}
@@ -196,5 +208,6 @@ func validApply(annotations map[string]string, resource string) bool {
 	cluster, ok := spec.(*infrav1.ZStackClusterSpec)
 	_, journal := obj.Metadata.Annotations[infrav1.CreateJournalAnnotation]
 	_, nodeUID := obj.Metadata.Annotations[infrav1.NodeUIDAnnotation]
-	return !nodeUID && !journal && !slices.Contains(obj.Metadata.Finalizers, infrav1.MachineFinalizer) && !nested && !binding && !clusterBinding && len(obj.Metadata.ManagedFields) == 0 && (!ok || cluster.ControlPlaneEndpoint == nil)
+	_, retire := obj.Metadata.Annotations[infrav1.RetireClaimAnnotation]
+	return !retire && !nodeUID && !journal && !slices.Contains(obj.Metadata.Finalizers, infrav1.MachineFinalizer) && !nested && !binding && !clusterBinding && len(obj.Metadata.ManagedFields) == 0 && (!ok || cluster.ControlPlaneEndpoint == nil)
 }
