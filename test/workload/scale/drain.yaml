@@ -1,0 +1,48 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: capz-drain
+spec:
+  maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: capz-drain
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: capz-drain
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: capz-drain
+  template:
+    metadata:
+      labels:
+        app: capz-drain
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 5
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app: capz-drain
+      containers:
+        - name: hold
+          image: registry.k8s.io/e2e-test-images/busybox:1.36.1-1
+          imagePullPolicy: Never
+          command: ["/bin/sh", "-c", "while true; do sleep 60; done"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
