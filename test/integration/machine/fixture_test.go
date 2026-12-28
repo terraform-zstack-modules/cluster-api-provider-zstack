@@ -195,11 +195,11 @@ func (l *lab) install(platform c.Platform) *machine {
 	must(t, l.api.Create(ctx, z))
 	r := controller.ZStackClusterReconciler{Client: l.api, APIReader: l.api, Observer: cluster.Observer{
 		Authorize: l.authorize, Sessions: l.pool,
-		External: func(_ context.Context, k network.Key, ep capi.APIEndpoint) c.Decision {
+		External: func(_ context.Context, k network.Key, ep capi.APIEndpoint) (string, c.Decision) {
 			if k.Scope != scope || k.ClusterUID != string(owner.UID) || ep != owner.Spec.ControlPlaneEndpoint {
-				return c.Denied
+				return "", c.Denied
 			}
-			return c.Allowed
+			return "external-pinned", c.Allowed
 		},
 	}}
 	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(z)})

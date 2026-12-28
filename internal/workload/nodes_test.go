@@ -268,3 +268,22 @@ func TestUntrustedServer(t *testing.T) {
 		t.Fatal("foreign server trusted")
 	}
 }
+
+func TestReadExternalEndpoint(t *testing.T) {
+	f := newFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `{"kind":"NodeList","apiVersion":"v1","metadata":{"resourceVersion":"1"},"items":[]}`)
+	})
+	f.infra.Spec.EndpointPolicy = infrav1.EndpointExternal
+	f.infra.Spec.ControlPlaneEndpoint = nil
+	if _, err := f.reader(t).Nodes(t.Context(), &f.owner, &f.infra); err == nil || f.requests.Load() != 0 {
+		t.Fatal("missing binding")
+	}
+	f.infra.Annotations = map[string]string{infrav1.ClusterBindingAnnotation: "checked-by-authorizer"}
+	if _, err := f.reader(t).Nodes(t.Context(), &f.owner, &f.infra); err != nil || f.requests.Load() != 1 {
+		t.Fatal("unreachable external endpoint")
+	}
+	f.infra.Spec.ControlPlaneEndpoint = &f.owner.Spec.ControlPlaneEndpoint
+	if _, err := f.reader(t).Nodes(t.Context(), &f.owner, &f.infra); err == nil || f.requests.Load() != 1 {
+		t.Fatal("copied endpoint")
+	}
+}

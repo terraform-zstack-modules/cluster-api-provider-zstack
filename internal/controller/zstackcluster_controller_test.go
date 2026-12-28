@@ -116,10 +116,10 @@ func newClusterCase(policy infrav1.EndpointPolicy) *clusterCase {
 	Expect(err).NotTo(HaveOccurred())
 	h.reconciler = &ZStackClusterReconciler{Client: k8sClient, APIReader: k8sClient, Scheme: k8sClient.Scheme(), Observer: cluster.Observer{
 		Authorize: authorize, Sessions: pool,
-		External: func(_ context.Context, key network.Key, ep clusterv1.APIEndpoint) c.Decision {
+		External: func(_ context.Context, key network.Key, ep clusterv1.APIEndpoint) (string, c.Decision) {
 			Expect(key).To(Equal(h.session.expected))
 			Expect(ep).To(Equal(h.owner.Spec.ControlPlaneEndpoint))
-			return c.Allowed
+			return "external-pinned", c.Allowed
 		},
 	}}
 	return h

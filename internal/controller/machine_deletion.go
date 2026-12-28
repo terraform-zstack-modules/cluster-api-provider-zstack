@@ -80,8 +80,8 @@ func (r *ZStackMachineReconciler) deleteMachine(ctx context.Context, obj *infrav
 	}
 	// A committed retirement claim resumes observation only. Never start a
 	// second cleanup against an instance that may already be recycled.
-	if r.Cleanup != nil && plan.claim == nil {
-		if done, err := r.cancelDelivery(authorized, obj, plan); err != nil || !done {
+	if channel := r.cleanupFor(authorized); channel != nil && plan.claim == nil {
+		if done, err := r.cancelDelivery(authorized, obj, plan, channel); err != nil || !done {
 			return ctrl.Result{RequeueAfter: clusterRetry}, err
 		}
 	}

@@ -40,6 +40,7 @@ type Binding struct {
 	Policy        infrav1.EndpointPolicy `json:"policy"`
 	Endpoint      clusterv1.APIEndpoint  `json:"endpoint"`
 	ReservationID string                 `json:"reservationID,omitempty"`
+	ExternalID    string                 `json:"externalID,omitempty"`
 }
 
 func (b Binding) Encode() (string, error) {
@@ -71,7 +72,7 @@ func (b Binding) matches(infra *infrav1.ZStackCluster, ownerUID types.UID) bool 
 	}
 	switch b.Policy {
 	case infrav1.EndpointManaged:
-		return b.ReservationID != "" && infra.Spec.ControlPlaneEndpoint != nil && *infra.Spec.ControlPlaneEndpoint == b.Endpoint
+		return b.ExternalID == "" && b.ReservationID != "" && infra.Spec.ControlPlaneEndpoint != nil && *infra.Spec.ControlPlaneEndpoint == b.Endpoint
 	case infrav1.EndpointExternal:
 		return b.ReservationID == "" && infra.Spec.ControlPlaneEndpoint == nil
 	default:
@@ -95,7 +96,7 @@ type Observer struct {
 	Sessions     Sessions
 	// External verifies network reachability, certificate identity and the
 	// administrator's explicit authorization for an existing endpoint.
-	External func(context.Context, network.Key, clusterv1.APIEndpoint) c.Decision
+	External func(context.Context, network.Key, clusterv1.APIEndpoint) (string, c.Decision)
 }
 
 type Observation struct {
@@ -171,7 +172,11 @@ func (o Observer) check(ctx context.Context, compute c.Compute, key network.Key,
 	b := Binding{Key: key, Policy: policy}
 	switch policy {
 	case infrav1.EndpointExternal:
-		if o.External == nil || o.External(ctx, key, endpoint) != c.Allowed {
+		var decision c.Decision
+		if o.External != nil {
+			b.ExternalID, decision = o.External(ctx, key, endpoint)
+		}
+		if decision != c.Allowed || strings.TrimSpace(b.ExternalID) == "" {
 			return Observation{Reason: "ExternalEndpointUnverified"}
 		}
 		b.Endpoint = endpoint

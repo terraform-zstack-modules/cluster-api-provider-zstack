@@ -17,9 +17,11 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"flag"
 	"os"
+	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -62,7 +64,7 @@ func init() {
 
 // nolint:gocyclo
 func main() {
-	var registrationPath string
+	var registrationPath, cleanupDir string
 	var metricsAddr string
 	var metricsCertPath, metricsCertName, metricsCertKey string
 	var webhookCertPath, webhookCertName, webhookCertKey string
@@ -72,8 +74,9 @@ func main() {
 	var secureMetrics bool
 	var enableHTTP2 bool
 	var tlsOpts []func(*tls.Config)
+	flag.StringVar(&cleanupDir, "cleanup-dir", "", "Absolute read-only directory of v2 per-machine cleanup proofs.")
 	flag.StringVar(&registrationPath, "registration-file", "",
-		"Absolute path of the read-only Cloud registration. Omit to deny Cloud operations.")
+		"Absolute path of the read-only platform registration. Omit to deny platform operations.")
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
@@ -197,17 +200,19 @@ func main() {
 		os.Exit(1)
 	}
 
-	store := registration.Store{Path: registrationPath, Reader: mgr.GetAPIReader(), FirstCreate: controller.FirstCreate}
+	store := registration.Store{Path: registrationPath, CleanupDir: cleanupDir,
+		Reader: mgr.GetAPIReader(), FirstCreate: controller.FirstCreate}
 	sessions, err := store.Sessions()
 	if err != nil {
-		setupLog.Error(err, "Cannot initialize Cloud session pool")
+		setupLog.Error(err, "Cannot initialize platform session pool")
 		os.Exit(1)
 	}
 	if err := (&controller.ZStackClusterReconciler{
 		APIReader: mgr.GetAPIReader(),
-		Observer:  cluster.Observer{CheckCluster: store.CheckCluster, Authorize: store.Authorize, Sessions: sessions},
-		Client:    mgr.GetClient(),
-		Scheme:    mgr.GetScheme(),
+		Observer: cluster.Observer{CheckCluster: store.CheckCluster, Authorize: store.Authorize, Sessions: sessions,
+			External: store.External},
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "zstackcluster")
 		os.Exit(1)
@@ -217,7 +222,9 @@ func main() {
 		Nodes:               nodes.Nodes,
 		APIReader:           mgr.GetAPIReader(),
 		Authorize:           store.Authorize,
-		CheckMachine:        store.CheckMachine,
+		CheckMachine:        store.CheckManagerMachine,
+		CleanupFor:          store.CleanupFor(sessions),
+		AuthorizeCreate:     store.AuthorizeCreate,
 		AuthorizeRetirement: store.AuthorizeRetirement,
 		Sessions:            sessions,
 		Resolve:             store.Resolve,
@@ -245,7 +252,14 @@ func main() {
 	}
 
 	setupLog.Info("Starting manager")
-	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
+	err = mgr.Start(ctrl.SetupSignalHandler())
+	closeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	closeErr := sessions.Close(closeCtx)
+	cancel()
+	if closeErr != nil {
+		setupLog.Error(closeErr, "Platform session revocation unconfirmed")
+	}
+	if err != nil {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}

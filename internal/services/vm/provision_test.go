@@ -395,3 +395,32 @@ func TestLostCASNeverReopensClaim(t *testing.T) {
 		}
 	}
 }
+
+func TestCreateOnlyPolicy(t *testing.T) {
+	for _, stage := range []int{1, 2, 3} {
+		f := provisionSetup(t)
+		p := f.service(t)
+		calls := 0
+		p.AuthorizeCreate = func(_ context.Context, b c.Binding) c.Decision {
+			calls++
+			if b != f.journal.record.Intent.Operation.Binding {
+				t.Fatal("incorrect binding")
+			}
+			if calls >= stage {
+				return c.Denied
+			}
+			return c.Allowed
+		}
+		if _, err := p.Provision(t.Context(), f.target, ""); !errors.Is(err, identity.ErrAccessDenied) || len(f.cloud.creates) != 0 || calls != stage {
+			t.Fatal("unauthorized submission")
+		}
+		if stage >= 2 && f.journal.record.State != Rejected {
+			t.Fatal("local abort did not release claim")
+		}
+		f.journal.record.State = Claimed
+		f.visible()
+		if _, err := p.Provision(t.Context(), f.target, ""); err != nil || calls != stage || len(f.cloud.creates) != 0 {
+			t.Fatal("expired logging proof prevented observation")
+		}
+	}
+}

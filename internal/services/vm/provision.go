@@ -71,11 +71,14 @@ type CreateJournal interface {
 }
 
 type Provisioner struct {
-	Bindings  identity.BindingStore
-	Sessions  *identity.Pool
-	Bootstrap BootstrapSource
-	Journal   CreateJournal
-	Now       func() time.Time
+	// AuthorizeCreate applies current write-only policy. A refusal must not
+	// prevent observing previously submitted work or retiring the instance.
+	AuthorizeCreate func(context.Context, c.Binding) c.Decision
+	Bindings        identity.BindingStore
+	Sessions        *identity.Pool
+	Bootstrap       BootstrapSource
+	Journal         CreateJournal
+	Now             func() time.Time
 }
 
 // ProvisionResult never retains bootstrap data. A successful submission still
@@ -250,6 +253,9 @@ func (p Provisioner) withClient(ctx context.Context, a createAttempt, run func(c
 func (p Provisioner) withRequest(ctx context.Context, a createAttempt, caps c.Capabilities, use func(c.CreateRequest, BootstrapValidity, DeliveryVersion) error) error {
 	spec := a.record.Parameters
 	op := a.record.Intent.Operation
+	if p.AuthorizeCreate != nil && p.AuthorizeCreate(ctx, op.Binding) != c.Allowed {
+		return identity.ErrAccessDenied
+	}
 	var dispatchErr error
 	err := p.Bootstrap.withVersion(ctx, op, a.machine, caps, func(data c.Bootstrap, validity BootstrapValidity, v BootstrapVersion) {
 		request := c.CreateRequest{
@@ -283,6 +289,9 @@ func (p Provisioner) submit(ctx context.Context, a createAttempt) (ProvisionResu
 				saved, err := p.Journal.Load(ctx, a.target)
 				if err != nil || saved != a.record || ctx.Err() != nil {
 					return ErrCreateConflict
+				}
+				if p.AuthorizeCreate != nil && p.AuthorizeCreate(ctx, req.Operation.Binding) != c.Allowed {
+					return identity.ErrAccessDenied
 				}
 				result.Submitted, result.Validity = true, validity
 				receipt := compute.CreateVM(ctx, req)
