@@ -18,7 +18,9 @@ package registration
 
 import (
 	"context"
+	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
@@ -27,6 +29,7 @@ import (
 	infrav1 "github.com/terraform-zstack-modules/cluster-api-provider-zstack/api/v1alpha1"
 	c "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/contracts"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/zstack"
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/zsvirt"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/cluster"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/identity"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/network"
@@ -37,12 +40,19 @@ import (
 // records. It must never borrow the session from which it was invoked.
 type Store struct {
 	Path        string
+	CleanupDir  string
 	Reader      client.Reader
 	FirstCreate func(context.Context, client.Reader, network.Key, string) (c.Operation, error)
 }
 
 type claimKey struct{}
+
 type machineKey struct{}
+
+type machineClaim struct {
+	Target identity.BindingTarget
+	Cancel bool
+}
 
 func (s Store) current(ctx context.Context) (grant, error) {
 	old, ok := ctx.Value(claimKey{}).(grant)
@@ -66,8 +76,15 @@ func (g grant) endpoint() clusterv1.APIEndpoint {
 
 func (g grant) matches(owner *clusterv1.Cluster, infra *infrav1.ZStackCluster) bool {
 	spec := infra.Spec
+	policy := g.Policy
+	if g.legacy() {
+		policy = infrav1.EndpointManaged
+	}
+	if !g.legacy() && (owner.Spec.ControlPlaneEndpoint != g.endpoint() || infra.Status.OwnedEndpointID != "" || infra.Spec.ControlPlaneEndpoint != nil) {
+		return false
+	}
 	if g.Namespace != owner.Namespace || g.Namespace != infra.Namespace || g.ClusterName != owner.Name || g.InfrastructureUID != string(infra.UID) ||
-		owner.Spec.InfrastructureRef.Name != infra.Name || spec.EndpointPolicy != infrav1.EndpointManaged || spec.Platform != infrav1.PlatformCloud ||
+		owner.Spec.InfrastructureRef.Name != infra.Name || spec.EndpointPolicy != policy || c.Platform(spec.Platform) != g.scope().Platform ||
 		g.Project != spec.Project || g.NetworkID != spec.NetworkID || g.Credential != spec.ConnectionSecret {
 		return false
 	}
@@ -83,11 +100,20 @@ func (g grant) matches(owner *clusterv1.Cluster, infra *infrav1.ZStackCluster) b
 	if !found {
 		return err == nil && spec.ControlPlaneEndpoint == nil
 	}
-	return err == nil && b.Key == g.key() && b.ReservationID == g.Reservation.ID && b.Endpoint == g.endpoint()
+	if err != nil || b.Key != g.key() || b.Endpoint != g.endpoint() {
+		return false
+	}
+	if g.legacy() {
+		return b.ReservationID == g.Reservation.ID
+	}
+	return b.ExternalID == g.pin()
 }
 
 // CheckCluster runs after CAPI ownership resolution, before reading Secrets.
 func (s Store) CheckCluster(ctx context.Context, owner *clusterv1.Cluster, infra *infrav1.ZStackCluster) (context.Context, error) {
+	if owner == nil || infra == nil {
+		return nil, identity.ErrAccessDenied
+	}
 	g, err := s.read(string(owner.UID))
 	if err != nil || ctx.Err() != nil || !g.matches(owner, infra) {
 		return nil, identity.ErrAccessDenied
@@ -98,6 +124,9 @@ func (s Store) CheckCluster(ctx context.Context, owner *clusterv1.Cluster, infra
 // CheckMachine also binds each role to the exact registered release and
 // offering. Reconcile supplies a freshly checked CAPI ownership chain.
 func (s Store) CheckMachine(ctx context.Context, owner *clusterv1.Cluster, infra *infrav1.ZStackCluster, m *clusterv1.Machine, vm *infrav1.ZStackMachine) (context.Context, error) {
+	if m == nil || vm == nil {
+		return nil, identity.ErrAccessDenied
+	}
 	ctx, err := s.CheckCluster(ctx, owner, infra)
 	if err != nil {
 		return nil, err
@@ -107,17 +136,19 @@ func (s Store) CheckMachine(ctx context.Context, owner *clusterv1.Cluster, infra
 	if _, cp := m.Labels[clusterv1.MachineControlPlaneLabel]; cp {
 		selected = g.ControlPlane
 	}
-	expected := infrav1.MachineParameters{ImageID: g.ImageID, NetworkID: g.NetworkID, OfferingID: selected.OfferingID, RootDiskGiB: selected.RootDiskGiB}
+	expected := infrav1.MachineParameters{ImageID: g.ImageID, NetworkID: g.NetworkID, OfferingID: selected.OfferingID, RootDiskGiB: selected.RootDiskGiB, CPU: selected.CPU, MemoryBytes: selected.MemoryBytes}
 	if m.Namespace != g.Namespace || vm.Namespace != g.Namespace || m.Spec.ClusterName != g.ClusterName || m.Spec.InfrastructureRef.Name != vm.Name ||
 		m.Spec.Version != g.Evidence.Kubernetes || vm.Spec.MachineParameters != expected {
 		return nil, identity.ErrAccessDenied
 	}
-	return context.WithValue(ctx, machineKey{}, string(m.UID)), nil
+	target := identity.BindingTarget{Key: client.ObjectKeyFromObject(vm), InfrastructureUID: vm.UID, MachineUID: m.UID, ClusterUID: owner.UID, Scope: g.scope()}
+	ctx = context.WithValue(ctx, machineKey{}, machineClaim{Target: target, Cancel: vm.DeletionTimestamp != nil && m.DeletionTimestamp != nil})
+	return ctx, nil
 }
 
 func (s Store) Authorize(ctx context.Context, req identity.Request) (identity.Registration, error) {
 	g, err := s.current(ctx)
-	if err != nil || req.Platform != c.Cloud || req.Namespace != g.Namespace || req.Project != g.Project || req.NetworkID != g.NetworkID ||
+	if err != nil || req.Platform != g.scope().Platform || req.Namespace != g.Namespace || req.Project != g.Project || req.NetworkID != g.NetworkID ||
 		req.ConnectionSecret.Namespace != g.Namespace || req.ConnectionSecret.Name != g.Credential || (req.Bound != nil && *req.Bound != g.scope()) {
 		return identity.Registration{}, identity.ErrAccessDenied
 	}
@@ -142,10 +173,10 @@ func requiredAPIs() map[c.Permission][]string {
 
 func (s Store) profile(ctx context.Context, scope c.Scope, account, id string) zstack.Profile {
 	g, err := s.current(ctx)
-	if err != nil || g.scope() != scope || g.AccountUUID != account || g.NetworkID != id {
+	if err != nil || scope.Platform != c.Cloud || g.scope() != scope || g.AccountUUID != account || g.NetworkID != id {
 		return zstack.Profile{}
 	}
-	return zstack.Profile{Scope: scope, AccountUUID: account, NetworkID: id, APIs: requiredAPIs(),
+	return zstack.Profile{Scope: scope, AccountUUID: account, NetworkID: id, APIs: g.apis(), PrincipalUUID: g.Evidence.Native.UserUUID,
 		MaxBootstrapBytes: g.Evidence.MaxBootstrapBytes, ProtectedBindings: g.Evidence.ProtectedBindings}
 }
 
@@ -153,7 +184,7 @@ func (s Store) profile(ctx context.Context, scope c.Scope, account, id string) z
 // infrastructure readiness. Cloud requires the protected operation for writes.
 func (s Store) Resolve(ctx context.Context, key network.Key) (network.Reservation, c.Reason) {
 	g, err := s.current(ctx)
-	if err != nil || g.key() != key || s.FirstCreate == nil || s.Reader == nil {
+	if err != nil || !g.legacy() || g.key() != key || s.FirstCreate == nil || s.Reader == nil {
 		return network.Reservation{}, c.PermissionDenied
 	}
 	r := g.Reservation
@@ -170,15 +201,66 @@ func (s Store) Resolve(ctx context.Context, key network.Key) (network.Reservatio
 }
 
 func (s Store) Sessions() (*identity.Pool, error) {
-	return identity.NewPool(s.Reader, s.Authorize, zstack.NewNetworkOpen(s.profile, zstack.Retirement{Claim: vmservice.ClaimRetirement}, s.Resolve), 30*time.Second)
+	return identity.NewCheckedPool(s.Reader, s.Authorize, s.open, 30*time.Second, s.preflight)
+}
+
+func (s Store) open(ctx context.Context, reg identity.Registration, hc *http.Client, cred identity.Credentials) (identity.Session, error) {
+	g, err := s.current(ctx)
+	if err != nil || g.scope() != reg.Scope {
+		return nil, identity.ErrAccessDenied
+	}
+	var open identity.Open
+	switch {
+	case g.legacy():
+		open = zstack.NewNetworkOpen(s.cloudProfile(true), zstack.Retirement{Claim: vmservice.ClaimRetirement}, s.Resolve)
+	case g.Platform == c.Cloud:
+		open = zstack.NewLifecycleOpen(s.cloudProfile(false), zstack.Retirement{Claim: vmservice.ClaimRetirement})
+	case g.Platform == c.ZSvirt:
+		open = zsvirt.NewAccountLifecycleOpen(s.virtProfile, zsvirt.Retirement{Claim: vmservice.ClaimRetirement})
+	default:
+		return nil, identity.ErrAccessDenied
+	}
+	return open(ctx, reg, hc, cred)
 }
 
 // AuthorizeRetirement is a separate Q6 decision, never inferred from a
 // successful permission query or the normal provisioning grant.
 func (s Store) AuthorizeRetirement(ctx context.Context, b c.Binding) c.Decision {
 	g, err := s.current(ctx)
-	if err != nil || !g.Retirement.allowed() || g.scope() != b.Scope || g.ClusterUID != b.ClusterUID || ctx.Value(machineKey{}) != b.MachineUID || b.MachineUID == "" || !uuid.MatchString(b.VMUUID) {
+	m, ok := ctx.Value(machineKey{}).(machineClaim)
+	if err != nil || !ok || !g.Retirement.allowed() || g.scope() != b.Scope || g.ClusterUID != b.ClusterUID || string(m.Target.MachineUID) != b.MachineUID || b.MachineUID == "" || !uuid.MatchString(b.VMUUID) {
 		return c.Denied
 	}
 	return c.Allowed
+}
+
+// AuthorizeCreate is deliberately separate from read, evidence collection and
+// retirement. Failed or expired logging audits must stop new sensitive delivery
+// while preserving recovery and revocation of previously submitted operations.
+func (s Store) AuthorizeCreate(ctx context.Context, b c.Binding) c.Decision {
+	g, err := s.current(ctx)
+	m, ok := ctx.Value(machineKey{}).(machineClaim)
+	if err != nil || !ok || m.Cancel || g.scope() != b.Scope || g.ClusterUID != b.ClusterUID ||
+		b.MachineUID == "" || string(m.Target.MachineUID) != b.MachineUID || !uuid.MatchString(b.VMUUID) {
+		return c.Denied
+	}
+	if g.legacy() || g.logsVerified(time.Now()) {
+		return c.Allowed
+	}
+	return c.Denied
+}
+
+func (g grant) logsVerified(now time.Time) bool {
+	e := g.Evidence
+	log := e.LogIsolation
+	for _, v := range []string{e.LogIsolationDigest, e.ConfigurationDigest, e.PlatformImageDigest, e.ImageDigest} {
+		if !digest.MatchString(v) || v == "sha256:"+strings.Repeat("0", 64) {
+			return false
+		}
+	}
+	return log.NoSensitiveOutput && !log.ScannedAt.IsZero() && !log.ScannedAt.After(now) && now.Before(log.ValidUntil) &&
+		log.Platform == g.Platform && log.ConnectionID == g.ConnectionID && log.Project == g.Project && log.Account == g.AccountUUID &&
+		log.NetworkID == g.NetworkID && log.Server == e.Server && log.SDK == e.SDK && log.Access == e.Access &&
+		log.ImageID == g.ImageID && log.ImageDigest == e.ImageDigest && log.PlatformImageDigest == e.PlatformImageDigest &&
+		log.ConfigurationDigest == e.ConfigurationDigest
 }

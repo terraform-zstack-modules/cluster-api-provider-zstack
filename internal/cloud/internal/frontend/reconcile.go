@@ -207,3 +207,30 @@ func (e *Endpoint) Reconcile(ctx context.Context, t Target, p Plan) (bool, c.Rea
 	}
 	return false, e.controls.Client.Apply(ctx, change)
 }
+
+// CheckAddress only validates the operator's independently managed reservation
+// against live inventory. It grants no membership authority and makes no claim
+// about backend readiness. This can run before the first API server exists.
+func (e *Endpoint) CheckAddress(ctx context.Context, g Grant) c.Reason {
+	if e == nil || e.inventory == nil || g.DelegateMembers || g.Plan != (Plan{}) {
+		return c.PermissionDenied
+	}
+	t := g.Target
+	if reason := t.check(e.platform); reason != c.NoFailure {
+		return reason
+	}
+	if reason := g.check(t); reason != c.NoFailure {
+		return reason
+	}
+	n, r := e.inventory.Network(ctx, t.Key)
+	if r != c.NoFailure {
+		return r
+	}
+	if r = g.checkNetwork(n); r != c.NoFailure {
+		return r
+	}
+	if ctx.Err() != nil {
+		return c.Timeout
+	}
+	return g.check(t)
+}

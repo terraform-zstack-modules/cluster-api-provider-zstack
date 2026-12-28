@@ -81,6 +81,7 @@ type slot struct {
 // identity. Revisions are opaque equality tokens. Never sort resource versions
 // or reuse a snapshot read before acquiring the per-identity lock.
 type Pool struct {
+	preflight func(context.Context, contracts.Compute) error
 	closed    atomic.Bool
 	reader    client.Reader
 	authorize Authorize
@@ -96,6 +97,21 @@ func NewPool(reader client.Reader, authorize Authorize, open Open, timeout time.
 		return nil, errors.New("invalid session pool configuration")
 	}
 	return &Pool{reader: reader, authorize: authorize, open: open, timeout: timeout}, nil
+}
+
+// NewCheckedPool adds a read-only preflight within every session loan. The
+// registration and both Secret revisions are confirmed again after the check.
+func NewCheckedPool(reader client.Reader, authorize Authorize, open Open, timeout time.Duration,
+	check func(context.Context, contracts.Compute) error) (*Pool, error) {
+	if check == nil {
+		return nil, ErrAccessDenied
+	}
+	pool, err := NewPool(reader, authorize, open, timeout)
+	if err != nil {
+		return nil, err
+	}
+	pool.preflight = check
+	return pool, nil
 }
 
 // WithSession lends a client for a single synchronous operation. The callback
@@ -141,6 +157,11 @@ func (p *Pool) WithSession(ctx context.Context, req Request, dispatch func(conte
 	caps, reason := s.session.Capabilities(ctx, reg.Scope, req.NetworkID)
 	if err = validate(caps, reason, reg.Scope, req.NetworkID); err != nil {
 		return s.disable(ctx, err)
+	}
+	if p.preflight != nil {
+		if err = p.preflight(ctx, s.session); err != nil {
+			return s.disable(ctx, ErrNetworkUnsupported)
+		}
 	}
 	if err = p.confirm(ctx, req, reg); err != nil {
 		return s.disable(ctx, err)

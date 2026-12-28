@@ -51,6 +51,8 @@ import (
 // ProtectedBindings requires enforced exclusive UUID allocation and protected
 // ownership tags. Ordinary editable user tags are insufficient.
 type Profile struct {
+	// PrincipalUUID pins a sub-user that has independently passed isolation checks.
+	PrincipalUUID          string
 	Scope                  c.Scope
 	AccountUUID, NetworkID string
 	APIs                   map[c.Permission][]string
@@ -324,6 +326,9 @@ func (s *session) Capabilities(ctx context.Context, scope c.Scope, network strin
 	profile := s.resolve(ctx, scope, s.account, network)
 	if profile.Scope != s.scope || profile.AccountUUID != s.account || profile.NetworkID != network {
 		return c.Capabilities{}, c.ScopeMismatch
+	}
+	if profile.PrincipalUUID != "" && profile.PrincipalUUID != s.user {
+		return c.Capabilities{}, c.PermissionDenied
 	}
 	if !profile.ProtectedBindings {
 		return c.Capabilities{}, c.PermissionUnknown

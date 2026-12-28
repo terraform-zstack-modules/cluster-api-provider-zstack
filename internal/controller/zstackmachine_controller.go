@@ -50,9 +50,11 @@ type ZStackMachineReconciler struct {
 	APIReader           client.Reader
 	CheckMachine        func(context.Context, *clusterv1.Cluster, *infrav1.ZStackCluster, *clusterv1.Machine, *infrav1.ZStackMachine) (context.Context, error)
 	Authorize           identity.Authorize
+	AuthorizeCreate     func(context.Context, c.Binding) c.Decision
 	AuthorizeRetirement func(context.Context, c.Binding) c.Decision
 	Sessions            *identity.Pool
 	Cleanup             vm.CleanupChannel
+	CleanupFor          func(context.Context) vm.CleanupChannel
 	Resolve             network.Resolve
 	Nodes               func(context.Context, *clusterv1.Cluster, *infrav1.ZStackCluster) ([]corev1.Node, error)
 }
@@ -100,7 +102,7 @@ func (r *ZStackMachineReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if record.State != vm.Claimed && bootstrap.CheckReference(ctx, record.Intent.Operation, client.ObjectKeyFromObject(&parents.machine)) != nil {
 		return retry, r.waiting(ctx, journal, "WaitingForBootstrap")
 	}
-	service := vm.Provisioner{Bindings: journal.store, Sessions: r.Sessions, Bootstrap: bootstrap, Journal: journal}
+	service := vm.Provisioner{AuthorizeCreate: r.AuthorizeCreate, Bindings: journal.store, Sessions: r.Sessions, Bootstrap: bootstrap, Journal: journal}
 	var hint string
 	if o := obj.Status.Operation; o != nil && o.ID == record.Intent.Operation.ID {
 		hint = o.TaskID

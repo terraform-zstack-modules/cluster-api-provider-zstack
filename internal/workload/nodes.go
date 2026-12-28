@@ -114,10 +114,16 @@ func active(obj client.Object) bool {
 func linked(owner *clusterv1.Cluster, infra *infrav1.ZStackCluster) bool {
 	ref := owner.Spec.InfrastructureRef
 	endpoint := owner.Spec.ControlPlaneEndpoint
+	matches := infra.Spec.ControlPlaneEndpoint != nil && endpoint == *infra.Spec.ControlPlaneEndpoint
+	if infra.Spec.EndpointPolicy == infrav1.EndpointExternal {
+		// The caller's mandatory Authorize verifies the protected binding
+		// against the registered listener, owner UID and current address.
+		matches = infra.Spec.ControlPlaneEndpoint == nil && infra.Annotations[infrav1.ClusterBindingAnnotation] != ""
+	}
 	addr, err := netip.ParseAddr(endpoint.Host)
 	return err == nil && addr.Is4() && endpoint.IsValid() && (owner.Spec.Paused == nil || !*owner.Spec.Paused) &&
 		ref.APIGroup == infrav1.GroupVersion.Group && ref.Kind == "ZStackCluster" && ref.Name == infra.Name &&
-		owner.Namespace == infra.Namespace && infra.Spec.ControlPlaneEndpoint != nil && endpoint == *infra.Spec.ControlPlaneEndpoint && owned(infra, owner)
+		owner.Namespace == infra.Namespace && matches && owned(infra, owner)
 }
 
 // CAPI may set a non-controller Cluster owner for standalone objects.

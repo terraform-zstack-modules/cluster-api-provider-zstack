@@ -33,6 +33,14 @@ import (
 // BootstrapCleanupComplete is independent of infrastructure and Node readiness.
 const BootstrapCleanupComplete = "BootstrapCleanupComplete"
 
+// Select by the already authorized cluster, never by the user object alone.
+func (r *ZStackMachineReconciler) cleanupFor(ctx context.Context) vm.CleanupChannel {
+	if r.CleanupFor != nil {
+		return r.CleanupFor(ctx)
+	}
+	return r.Cleanup
+}
+
 func (r *ZStackMachineReconciler) observeCleanup(ctx context.Context, j *machineJournal, obj *infrav1.ZStackMachine, node types.UID, result ctrl.Result) (ctrl.Result, error) {
 	check := func(ctx context.Context) bool {
 		current, record, err := j.read(ctx)
@@ -54,9 +62,9 @@ func (r *ZStackMachineReconciler) observeCleanup(ctx context.Context, j *machine
 	if err != nil || record.State != vm.Claimed {
 		return result, nil
 	}
-	service := vm.BootstrapCleanup{Channel: r.Cleanup, Check: check}
+	service := vm.BootstrapCleanup{Channel: r.cleanupFor(ctx), Check: check}
 	reason := service.Reconcile(ctx, record, node, false)
-	if reason != vm.CleanupConfirmed && r.Cleanup != nil {
+	if reason != vm.CleanupConfirmed && service.Channel != nil {
 		result.RequeueAfter = clusterRetry
 	}
 	return result, r.cleanupStatus(ctx, obj, reason)
@@ -64,7 +72,7 @@ func (r *ZStackMachineReconciler) observeCleanup(ctx context.Context, j *machine
 
 // Only a verified deletion plan can enter cancellation. Do not wait for a
 // workload NodeRef, or require an operational workload control plane.
-func (r *ZStackMachineReconciler) cancelDelivery(ctx context.Context, obj *infrav1.ZStackMachine, plan deletionPlan) (bool, error) {
+func (r *ZStackMachineReconciler) cancelDelivery(ctx context.Context, obj *infrav1.ZStackMachine, plan deletionPlan, channel vm.CleanupChannel) (bool, error) {
 	check := func(ctx context.Context) bool {
 		fresh, err := r.refreshDeletion(ctx, plan)
 		return err == nil && fresh.ResourceVersion == obj.ResourceVersion
@@ -72,7 +80,7 @@ func (r *ZStackMachineReconciler) cancelDelivery(ctx context.Context, obj *infra
 	if !check(ctx) {
 		return false, nil
 	}
-	service := vm.BootstrapCleanup{Channel: r.Cleanup, Check: check}
+	service := vm.BootstrapCleanup{Channel: channel, Check: check}
 	reason := service.Reconcile(ctx, plan.create, "", true)
 	before := obj.ResourceVersion
 	err := r.cleanupStatus(ctx, obj, reason)

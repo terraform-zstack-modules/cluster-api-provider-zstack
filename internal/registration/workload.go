@@ -30,7 +30,7 @@ import (
 func (s Store) AuthorizeWorkload(ctx context.Context, owner *clusterv1.Cluster, infra *infrav1.ZStackCluster) error {
 	g, err := s.current(ctx)
 	if err != nil || owner == nil || infra == nil || g.ClusterUID != string(owner.UID) || !g.matches(owner, infra) ||
-		infra.Spec.ControlPlaneEndpoint == nil || owner.Spec.ControlPlaneEndpoint != g.endpoint() {
+		infra.Annotations[infrav1.ClusterBindingAnnotation] == "" || owner.Spec.ControlPlaneEndpoint != g.endpoint() {
 		return identity.ErrAccessDenied
 	}
 	return nil
