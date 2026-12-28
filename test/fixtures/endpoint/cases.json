@@ -1,0 +1,38 @@
+{
+  "platforms": ["Cloud", "ZSvirt"],
+  "baseline": {
+    "mode": "ExternalTCP",
+    "network": "L3BasicNetwork",
+    "frontend": "192.0.2.10",
+    "port": 6443,
+    "nodeCIDR": "192.0.2.0/24",
+    "reserved": "192.0.2.8/29",
+    "dynamicRange": ["192.0.2.100", "192.0.2.199"],
+    "backends": ["192.0.2.101", "192.0.2.102"],
+    "ipSAN": "192.0.2.10",
+    "scopeMatches": true,
+    "reservationCurrent": true,
+    "listenerExclusive": true,
+    "managementRoute": true,
+    "nodeReturnRoute": true,
+    "healthRoute": true,
+    "delegateMembers": true,
+    "l2MoveAllowed": false
+  },
+  "cases": [
+    {"change": {}, "expect": "Candidate", "writes": "OwnedMembersOnly"},
+    {"change": {"delegateMembers": false}, "expect": "OwnerActionRequired", "writes": "None"},
+    {"change": {"mode": "ManagedLB"}, "expect": "ManagedModeDisabled", "writes": "None"},
+    {"change": {"mode": "FloatingVIP"}, "expect": "L2MoveBlocked", "writes": "None"},
+    {"change": {"mode": "FirstVM"}, "expect": "PrototypeOnly", "writes": "None"},
+    {"change": {"listenerExclusive": false}, "expect": "PortConflict", "writes": "None"},
+    {"change": {"scopeMatches": false}, "expect": "ScopeMismatch", "writes": "None"},
+    {"change": {"reservationCurrent": false}, "expect": "ReservationExpired", "writes": "None"},
+    {"change": {"network": "L3VpcNetwork"}, "expect": "NetworkModeChanged", "writes": "None"},
+    {"change": {"managementRoute": false}, "expect": "ManagementRouteMissing", "writes": "None"},
+    {"change": {"nodeReturnRoute": false}, "expect": "NodeReturnRouteMissing", "writes": "None"},
+    {"change": {"healthRoute": false}, "expect": "HealthRouteMissing", "writes": "None"},
+    {"change": {"ipSAN": "192.0.2.101"}, "expect": "SANMismatch", "writes": "None"},
+    {"change": {"dynamicRange": ["192.0.2.10", "192.0.2.199"]}, "expect": "AddressConflict", "writes": "None"}
+  ]
+}
