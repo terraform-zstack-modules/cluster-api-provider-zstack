@@ -63,6 +63,7 @@ type Status struct {
 	Phase, ProbeReason    string
 	Blockers              []cluster.Blocker
 	BusinessReady         bool
+	Diagnostics           []cluster.Blocker `json:",omitempty"`
 }
 
 var ErrObservation = errors.New("CurrentObservationUnavailable")
