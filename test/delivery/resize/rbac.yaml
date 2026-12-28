@@ -1,0 +1,72 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  namespace: team-a
+  name: resizer
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  namespace: team-a
+  name: resizer
+rules:
+  - apiGroups: [cluster.x-k8s.io]
+    resources: [clusters]
+    resourceNames: [demo]
+    verbs: [get]
+  - apiGroups: [infrastructure.cluster.x-k8s.io]
+    resources: [zstackclusters]
+    resourceNames: [demo]
+    verbs: [get]
+  - apiGroups: [cluster.x-k8s.io]
+    resources: [machinedeployments]
+    resourceNames: [demo-workers]
+    verbs: [get]
+  - apiGroups: [cluster.x-k8s.io]
+    resources: [machinedeployments/scale]
+    resourceNames: [demo-workers]
+    verbs: [update]
+  - apiGroups: [cluster.x-k8s.io]
+    resources: [machines, machinesets]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  namespace: team-a
+  name: resizer
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: resizer
+subjects:
+  - kind: ServiceAccount
+    namespace: team-a
+    name: resizer
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: team-a-demo-resizer
+rules:
+  - apiGroups: [""]
+    resources: [namespaces]
+    resourceNames: [kube-system]
+    verbs: [get]
+  - apiGroups: [authentication.k8s.io]
+    resources: [selfsubjectreviews]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: team-a-demo-resizer
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: team-a-demo-resizer
+subjects:
+  - kind: ServiceAccount
+    namespace: team-a
+    name: resizer
