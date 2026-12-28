@@ -102,13 +102,8 @@ func (r Retirement) observe(ctx context.Context, compute c.Compute, create Creat
 		caps.Permissions[c.OperationRead] != c.Allowed || caps.Permissions[c.VMRetire] != c.Allowed {
 		return RetireResult{Reason: RetireDenied}
 	}
-	// Cloud has no detached poll. For a queryable create, a known outstanding
-	// task must first settle. The disk inventory is always required afterwards.
-	if claim == nil && createTask != "" && caps.TaskQuery == c.Allowed {
-		receipt := compute.QueryTask(ctx, op, createTask)
-		if receipt.Outcome() != c.Completed || receipt.TaskID() != "" && receipt.TaskID() != createTask {
-			return RetireResult{Reason: "WaitingForCreateTask"}
-		}
+	if claim == nil && createTask != "" && !canInspectCreate(ctx, compute, op, createTask, caps.TaskQuery) {
+		return RetireResult{Reason: "WaitingForCreateTask"}
 	}
 	target, reason := recycler.InspectRetirement(ctx, b)
 	if reason != c.NoFailure {
@@ -142,6 +137,24 @@ func (r Retirement) observe(ctx context.Context, compute c.Compute, create Creat
 	default:
 		return RetireResult{Reason: RetireConflict}
 	}
+}
+
+// Cloud has no detached poll. ZSvirt keeps the original job ID in status
+// even after task.Observe recovered the VM by binding. An expired job only
+// permits the normal ownership and root checks, never a write by itself.
+func canInspectCreate(ctx context.Context, compute c.Compute, op c.Operation, id string, query c.Decision) bool {
+	zsvirt := op.Binding.Scope.Platform == c.ZSvirt
+	if query != c.Allowed {
+		return op.Binding.Scope.Platform == c.Cloud
+	}
+	if zsvirt && id != op.ID {
+		return false
+	}
+	receipt := compute.QueryTask(ctx, op, id)
+	if receipt.Outcome() == c.Completed {
+		return receipt.TaskID() == "" || receipt.TaskID() == id
+	}
+	return zsvirt && receipt.TaskID() == id && receipt.Outcome() == c.Unknown && receipt.Reason() == c.NotFound
 }
 
 func (r Retirement) submit(ctx context.Context, recycler c.Recycler, want RetireClaim, target c.RecycleTarget) RetireResult {
