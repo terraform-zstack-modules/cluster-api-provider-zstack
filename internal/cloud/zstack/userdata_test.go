@@ -27,21 +27,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zstackio/zstack-sdk-go-v2/pkg/param"
-	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
-	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
-	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-
 	c "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/contracts"
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/internal/deliverytest"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/vm"
+	"github.com/zstackio/zstack-sdk-go-v2/pkg/param"
 )
 
-const probeText = "## template: jinja\n#cloud-config\n# {{ v1.instance_id }} \u2603\r\n"
+const probeText = deliverytest.ProbeText
 
 func guestReport(req c.CreateRequest, data []byte) GuestDelivery {
 	return GuestDelivery{Binding: req.Operation.Binding, NetworkID: req.NetworkID, ImageID: req.ImageID,
@@ -105,43 +97,6 @@ func TestDeliveryEvidence(t *testing.T) {
 	}
 }
 
-// Model the Machine -> KubeadmConfig -> Secret chain. In the replay case
-// Machine B references the genuine config and data of A, without swapping
-// the owner. The original source must prevent entry into the Cloud adapter.
-func deliverySource(t *testing.T, b c.Binding, replay bool) (vm.BootstrapSource, client.ObjectKey) {
-	t.Helper()
-	scheme := runtime.NewScheme()
-	if corev1.AddToScheme(scheme) != nil || clusterv1.AddToScheme(scheme) != nil {
-		t.Fatal("scheme")
-	}
-	ns := b.Scope.Namespace
-	cluster := &clusterv1.Cluster{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "sample", UID: types.UID(b.ClusterUID)}}
-	const configName = "marker-config"
-	machine := &clusterv1.Machine{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: workerName, UID: types.UID(b.MachineUID)}}
-	machine.Spec.ClusterName = cluster.Name
-	machine.Spec.Bootstrap = clusterv1.Bootstrap{ConfigRef: clusterv1.ContractVersionedObjectReference{
-		APIGroup: "bootstrap.cluster.x-k8s.io", Kind: "KubeadmConfig", Name: configName}, DataSecretName: new(configName)}
-	owner := metav1.NewControllerRef(machine, clusterv1.GroupVersion.WithKind("Machine"))
-	if replay {
-		owner.UID = "other-worker"
-	}
-	config := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "bootstrap.cluster.x-k8s.io/v1beta2", "kind": "KubeadmConfig",
-		"status": map[string]any{"initialization": map[string]any{"dataSecretCreated": true}, "dataSecretName": configName},
-	}}
-	config.SetNamespace(ns)
-	config.SetName(configName)
-	config.SetUID("config-uid")
-	config.SetOwnerReferences([]metav1.OwnerReference{*owner})
-	labels := map[string]string{clusterv1.ClusterNameLabel: cluster.Name}
-	config.SetLabels(labels)
-	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: configName, UID: "marker-secret", ResourceVersion: "1", Labels: labels,
-		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(config, config.GroupVersionKind())}},
-		Type: clusterv1.ClusterSecretType, Data: map[string][]byte{"value": []byte(probeText)}}
-	reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, machine, config, secret).Build()
-	return vm.BootstrapSource{Reader: reader}, client.ObjectKeyFromObject(machine)
-}
-
 func TestCloudBootstrapDelivery(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
@@ -153,7 +108,7 @@ func TestCloudBootstrapDelivery(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture()
 			req := f.request()
-			source, key := deliverySource(t, req.Operation.Binding, tc.replay)
+			source, key := deliverytest.Source(t, req.Operation.Binding, tc.replay)
 			if tc.expired {
 				source.Issuer = func(_ context.Context, v vm.BootstrapVersion) (*vm.BootstrapDeadline, error) {
 					return &vm.BootstrapDeadline{Version: v, ExpiresAt: time.Unix(1, 0)}, nil
