@@ -52,6 +52,7 @@ type ZStackMachineReconciler struct {
 	Authorize           identity.Authorize
 	AuthorizeRetirement func(context.Context, c.Binding) c.Decision
 	Sessions            *identity.Pool
+	Cleanup             vm.CleanupChannel
 	Resolve             network.Resolve
 	Nodes               func(context.Context, *clusterv1.Cluster, *infrav1.ZStackCluster) ([]corev1.Node, error)
 }
@@ -230,7 +231,10 @@ func (r *ZStackMachineReconciler) publishMachine(ctx context.Context, j *machine
 	}
 	addresses := internalAddresses(instance.Addresses)
 	if len(addresses) == 0 {
-		return retry, r.machineStatus(ctx, obj, "WaitingForAddress", receipt, nil, "")
+		if err := r.machineStatus(ctx, obj, "WaitingForAddress", receipt, nil, ""); err != nil {
+			return retry, err
+		}
+		return r.observeCleanup(ctx, j, obj, "", retry)
 	}
 	if obj.Spec.ProviderID == "" {
 		patch := client.MergeFromWithOptions(obj.DeepCopy(), client.MergeFromWithOptimisticLock{})
@@ -270,8 +274,14 @@ func (r *ZStackMachineReconciler) machineStatus(ctx context.Context, obj *infrav
 		obj.Status.VMUUID = uuid
 		obj.Status.Initialization.Provisioned = new(true)
 		cond.Status = metav1.ConditionTrue
-	} else if meta.FindStatusCondition(obj.Status.Conditions, NodeIdentityVerified) != nil {
-		meta.SetStatusCondition(&obj.Status.Conditions, identityCondition(obj, metav1.ConditionUnknown, "InstanceUnverified"))
+	} else {
+		if meta.FindStatusCondition(obj.Status.Conditions, NodeIdentityVerified) != nil {
+			meta.SetStatusCondition(&obj.Status.Conditions, identityCondition(obj, metav1.ConditionUnknown, "InstanceUnverified"))
+		}
+		// A past successful read does not establish current channel safety.
+		if reason != "WaitingForAddress" && meta.IsStatusConditionTrue(obj.Status.Conditions, BootstrapCleanupComplete) {
+			meta.SetStatusCondition(&obj.Status.Conditions, cleanupCondition(obj, vm.CleanupUnverified))
+		}
 	}
 	meta.SetStatusCondition(&obj.Status.Conditions, cond)
 	if equality.Semantic.DeepEqual(before.Status, obj.Status) {

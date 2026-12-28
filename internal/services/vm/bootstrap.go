@@ -99,7 +99,16 @@ func (s BootstrapSource) CheckReference(ctx context.Context, op c.Operation, key
 // Supply an operation from the protected binding and fresh channel capabilities.
 // The callback is synchronous and must not retain the material or log it.
 func (s BootstrapSource) WithBootstrap(ctx context.Context, op c.Operation, key client.ObjectKey, caps c.Capabilities, deliver func(c.Bootstrap, BootstrapValidity)) error {
-	if s.Reader == nil || deliver == nil || ctx.Err() != nil {
+	if deliver == nil {
+		return ErrBootstrapUnavailable
+	}
+	return s.withVersion(ctx, op, key, caps, func(data c.Bootstrap, validity BootstrapValidity, _ BootstrapVersion) {
+		deliver(data, validity)
+	})
+}
+
+func (s BootstrapSource) withVersion(ctx context.Context, op c.Operation, key client.ObjectKey, caps c.Capabilities, deliver func(c.Bootstrap, BootstrapValidity, BootstrapVersion)) error {
+	if s.Reader == nil || ctx.Err() != nil {
 		return ErrBootstrapUnavailable
 	}
 	if op.Check(caps.Scope, c.Create) != c.NoFailure || key.Namespace != caps.Scope.Namespace || !validName(key.Name) {
@@ -147,7 +156,7 @@ func (s BootstrapSource) WithBootstrap(ctx context.Context, op c.Operation, key 
 		}
 		validity = BeforeDeadline
 	}
-	deliver(c.NewBootstrap(data), validity)
+	deliver(c.NewBootstrap(data), validity, version)
 	return nil
 }
 
