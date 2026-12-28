@@ -45,6 +45,8 @@ import (
 
 	infra "github.com/terraform-zstack-modules/cluster-api-provider-zstack/api/v1alpha1"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/cluster"
+	tcpcloud "github.com/terraform-zstack-modules/cluster-api-provider-zstack/templates/endpoint/cloud"
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/templates/endpoint/zsvirt"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/templates/kubeadm"
 )
 
@@ -67,6 +69,7 @@ const (
 	requestKey   = prefix + "delivery-request"
 	clusterKey   = prefix + "delivery-cluster"
 	specKey      = prefix + "delivery-spec"
+	templateKind = "ZStackMachineTemplate"
 	clusterKind  = "Cluster"
 	infraKind    = "ZStackCluster"
 	poolKind     = "MachineDeployment"
@@ -177,7 +180,7 @@ func (p *plan) prepare(ctx context.Context, template []byte) error {
 	if digest(template) != p.approval.TemplateDigest {
 		return invalidTemplate
 	}
-	raw, err := kubeadm.Render(template, vars)
+	raw, err := p.req.renderTemplate(template, vars)
 	if err != nil {
 		return invalidTemplate
 	}
@@ -191,9 +194,19 @@ func (p *plan) prepare(ctx context.Context, template []byte) error {
 	return p.inspect(ctx)
 }
 
+func (r Request) renderTemplate(template []byte, vars map[string]string) ([]byte, error) {
+	if r.Endpoint.Mode == externalTCP {
+		if r.Platform == string(infra.PlatformZSVirt) {
+			return zsvirt.Render(template, vars)
+		}
+		return tcpcloud.Render(template, vars)
+	}
+	return kubeadm.Render(template, vars)
+}
+
 func (p *plan) render(raw []byte) error {
 	d := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(raw), 4096)
-	for _, kind := range []string{clusterKind, infraKind, "ZStackMachineTemplate", "ZStackMachineTemplate",
+	for _, kind := range []string{clusterKind, infraKind, templateKind, templateKind,
 		kcpKind, "KubeadmConfigTemplate", poolKind} {
 		obj := &u.Unstructured{}
 		if d.Decode(obj) != nil || obj.GetKind() != kind || obj.GetNamespace() != p.req.Namespace || obj.GetName() == "" ||
@@ -330,7 +343,11 @@ func (p *plan) spec(obj *u.Unstructured) string {
 	}
 	switch obj.GetKind() {
 	case clusterKind, infraKind:
-		if ep, ok := copySpec["controlPlaneEndpoint"]; ok {
+		ep, ok := copySpec["controlPlaneEndpoint"]
+		if p.req.Endpoint.Mode == externalTCP && ok != (obj.GetKind() == clusterKind) {
+			return ""
+		}
+		if ok {
 			endpoint, ok := ep.(map[string]any)
 			if !ok || endpoint["host"] != p.req.Endpoint.Host || endpoint["port"] != int64(p.req.Endpoint.Port) {
 				return ""
@@ -417,8 +434,15 @@ func (p *plan) checkBinding(obj *u.Unstructured, uid types.UID) error {
 		}
 		return nil
 	}
+	reservation := p.approval.Endpoint.ID
+	if p.req.Endpoint.Mode == externalTCP {
+		reservation = ""
+		if !validExternalID(b.ExternalID) || b.ExternalID != p.approval.Endpoint.ExternalID {
+			return &FieldError{Field: hostField, Reason: "BindingRequired"}
+		}
+	}
 	if p.approval.Endpoint.ApprovedClusterUID != string(uid) || b.Key.Scope.ConnectionID != p.approval.ConnectionID ||
-		b.ReservationID != p.approval.Endpoint.ID || b.Endpoint.Host != p.req.Endpoint.Host || b.Endpoint.Port != p.req.Endpoint.Port {
+		b.ReservationID != reservation || b.Endpoint.Host != p.req.Endpoint.Host || b.Endpoint.Port != p.req.Endpoint.Port {
 		return &FieldError{Field: "endpoint.host", Reason: "BindingRequired"}
 	}
 	return nil

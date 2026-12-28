@@ -50,6 +50,8 @@ type AccessRequest struct {
 // AccessGrant is a protected decision for one authenticated operations account.
 // Neither the caller's identity nor a Secret name comes from the request.
 type AccessGrant struct {
+	ExternalID string         `json:"externalID,omitempty"`
+	Platform   infra.Platform `json:"platform,omitempty"`
 	AccessRequest
 	Principal         string    `json:"principal"`
 	PrincipalUID      string    `json:"principalUID"`
@@ -185,9 +187,16 @@ func (b AccessBroker) export(ctx context.Context, g AccessGrant, send func([]byt
 	owner := &clusterv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: g.Name, Namespace: g.Namespace, UID: g.ClusterUID}}
 	owner.Spec.ControlPlaneEndpoint = clusterv1.APIEndpoint{Host: ep.Addr().String(), Port: int32(ep.Port())}
 	target := &infra.ZStackCluster{ObjectMeta: metav1.ObjectMeta{Name: g.Name, Namespace: g.Namespace, UID: g.InfrastructureUID}}
+	platform := g.Platform
+	if platform == "" && g.ExternalID == "" {
+		platform = infra.PlatformCloud
+	}
+	if platform != infra.PlatformCloud && platform != infra.PlatformZSVirt {
+		return ErrAccessDenied
+	}
 	reader := workload.Reader{Management: b.API, Authorize: func(ctx context.Context, c *clusterv1.Cluster, z *infra.ZStackCluster) error {
 		binding, ok, err := cluster.ReadBinding(z, c.UID)
-		if err != nil || !ok || binding.Key.Scope.ConnectionID != g.ConnectionID || z.Spec.Platform != infra.PlatformCloud || z.Spec.Project != g.Project ||
+		if err != nil || !ok || binding.ExternalID != g.ExternalID || (binding.Policy == infra.EndpointExternal && !validExternalID(g.ExternalID)) || binding.Key.Scope.ConnectionID != g.ConnectionID || z.Spec.Platform != platform || z.Spec.Project != g.Project ||
 			c.Spec.ControlPlaneRef.Name != g.Name+"-cp" || binding.Endpoint != owner.Spec.ControlPlaneEndpoint || !b.current(g) {
 			return ErrAccessDenied
 		}

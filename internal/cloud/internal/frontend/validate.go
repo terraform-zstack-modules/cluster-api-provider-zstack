@@ -23,6 +23,7 @@ import (
 	"time"
 
 	c "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/contracts"
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/network"
 )
 
 func valid(values ...string) bool {
@@ -73,6 +74,13 @@ func (g Grant) checkNetwork(n Network) c.Reason {
 	if n.Type != "L3BasicNetwork" || !n.DHCP || !n.Userdata || len(n.Ranges) == 0 {
 		return c.Unsupported
 	}
+	return g.checkRanges(n.Ranges)
+}
+
+func (g Grant) checkRanges(ranges []network.Range) c.Reason {
+	if len(ranges) == 0 {
+		return c.Unsupported
+	}
 	var checked [4]netip.Prefix
 	for i, cidr := range []string{g.NodeCIDR, g.ManagementCIDR, g.PodCIDR, g.ServiceCIDR} {
 		p, err := netip.ParsePrefix(cidr)
@@ -89,7 +97,7 @@ func (g Grant) checkNetwork(n Network) c.Reason {
 		return c.InvalidRequest
 	}
 	var gw netip.Addr
-	for _, r := range n.Ranges {
+	for _, r := range ranges {
 		if r.NetworkID != g.Target.Key.NetworkID || r.CIDR != g.NodeCIDR {
 			return c.ScopeMismatch
 		}
@@ -126,4 +134,10 @@ func (g Grant) validPlan(p Plan, n Network) bool {
 	old, next := p.Old != (Member{}), p.New != (Member{})
 	return p == g.Plan && valid(p.ID) && (old || next) && (!old || g.member(p.Old, n)) && (!next || g.member(p.New, n)) &&
 		(!old || !next || !overlap(p.Old, p.New))
+}
+
+// ValidateRanges checks only the address plan before a Cluster UID exists.
+// Live network capabilities and grant identity still require Preflight.
+func (g Grant) ValidateRanges(ranges []network.Range) c.Reason {
+	return g.checkRanges(ranges)
 }
