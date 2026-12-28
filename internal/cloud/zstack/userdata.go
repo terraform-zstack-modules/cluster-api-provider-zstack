@@ -17,15 +17,14 @@ limitations under the License.
 package zstack
 
 import (
-	"crypto/sha256"
 	"encoding/base64"
 
 	c "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/contracts"
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/internal/userdata"
 )
 
 const (
-	userDataPrefix   = "userdata::"
-	redactedDelivery = "[redacted]"
+	userDataPrefix = "userdata::"
 )
 
 // The input is CABPK's decoded Secret.data["value"], not a Kubernetes JSON
@@ -36,71 +35,18 @@ func userDataTag(data c.Bootstrap) string {
 	return userDataPrefix + base64.StdEncoding.EncodeToString(raw)
 }
 
-// GuestDelivery is independent test evidence collected from an isolated
-// instance, never from a user-supplied annotation, tag, IP or hostname.
-// Only compare an inert probe, never export a hash of a real join ticket.
-type GuestDelivery struct {
-	Binding                                 c.Binding         `json:"-"`
-	NetworkID, ImageID                      string            `json:"-"`
-	CloudID, InstanceID, RenderedInstanceID string            `json:"-"`
-	Bytes                                   int               `json:"-"`
-	Digest                                  [sha256.Size]byte `json:"-"`
-	Isolated                                bool              `json:"-"`
-}
-
-func (GuestDelivery) String() string   { return redactedDelivery }
-func (GuestDelivery) GoString() string { return redactedDelivery }
-
-type DeliveryFailure string
+type GuestDelivery = userdata.GuestDelivery
+type DeliveryFailure = userdata.DeliveryFailure
+type DeliveryProof = userdata.DeliveryProof
 
 const (
-	MissingEvidence   DeliveryFailure = "DeliveryEvidenceMissing"
-	UntrustedIdentity DeliveryFailure = "InstanceIdentityUntrusted"
-	TruncatedData     DeliveryFailure = "UserDataTruncated"
-	ChangedData       DeliveryFailure = "UserDataMismatch"
+	MissingEvidence   = userdata.MissingEvidence
+	UntrustedIdentity = userdata.UntrustedIdentity
+	TruncatedData     = userdata.TruncatedData
+	ChangedData       = userdata.ChangedData
 )
 
-// DeliveryProof is valid only for the combination under test. It is not
-// proof of successful kubeadm join, a NodeRef, or cleanup of a cloud copy.
-type DeliveryProof struct {
-	scope              c.Scope
-	networkID, imageID string
-	size               int
-}
-
-func (DeliveryProof) String() string   { return redactedDelivery }
-func (DeliveryProof) GoString() string { return redactedDelivery }
-
-// Covers bounds the raw payload size by the independently verified probe.
-// Registration must also validate the release, import and negative tests.
-func (p DeliveryProof) Covers(scope c.Scope, networkID, imageID string, size int) bool {
-	return size > 0 && size <= p.size && p.scope == scope && p.networkID == networkID && p.imageID == imageID
-}
-
-// VerifyUserData compares the original probe against an authenticated
-// per-instance capture and a fresh exact LookupVM result. Failure returns
-// no usable evidence. Callers retain only the reason and original intent.
+// VerifyUserData only accepts evidence from this adapter's platform.
 func VerifyUserData(req c.CreateRequest, instances []c.Instance, guest GuestDelivery) (DeliveryProof, DeliveryFailure) {
-	b := req.Operation.Binding
-	if b.Scope.Platform != c.Cloud || req.Operation.Check(b.Scope, c.Create) != c.NoFailure || !validBinding(b) ||
-		!uuid.MatchString(req.ImageID) || !uuid.MatchString(req.NetworkID) || !guest.Isolated || guest.Digest == ([sha256.Size]byte{}) || guest.Bytes < 0 {
-		return DeliveryProof{}, MissingEvidence
-	}
-	if len(instances) != 1 || !instances[0].Protected || instances[0].State != c.Present || instances[0].Binding != b ||
-		guest.Binding != b || guest.NetworkID != req.NetworkID || guest.ImageID != req.ImageID ||
-		guest.CloudID != "zstack" || guest.InstanceID != b.VMUUID || guest.RenderedInstanceID != b.VMUUID {
-		return DeliveryProof{}, UntrustedIdentity
-	}
-	raw := req.Bootstrap.Bytes()
-	defer clear(raw)
-	if len(raw) == 0 {
-		return DeliveryProof{}, MissingEvidence
-	}
-	if guest.Bytes < len(raw) {
-		return DeliveryProof{}, TruncatedData
-	}
-	if guest.Bytes != len(raw) || guest.Digest != sha256.Sum256(raw) {
-		return DeliveryProof{}, ChangedData
-	}
-	return DeliveryProof{scope: b.Scope, networkID: req.NetworkID, imageID: req.ImageID, size: len(raw)}, ""
+	return userdata.VerifyUserData(c.Cloud, req, instances, guest)
 }
