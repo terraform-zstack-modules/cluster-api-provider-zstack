@@ -41,26 +41,32 @@ func identityCondition(obj *infrav1.ZStackMachine, status metav1.ConditionStatus
 	return metav1.Condition{Type: NodeIdentityVerified, Status: status, Reason: reason, ObservedGeneration: obj.Generation}
 }
 
-func (r *ZStackMachineReconciler) reportIdentity(ctx context.Context, obj *infrav1.ZStackMachine, status metav1.ConditionStatus, reason string) (ctrl.Result, error) {
+func (r *ZStackMachineReconciler) reportIdentity(ctx context.Context, j *machineJournal, obj *infrav1.ZStackMachine, status metav1.ConditionStatus, reason string) (ctrl.Result, error) {
 	result := ctrl.Result{RequeueAfter: clusterRetry}
 	if status == metav1.ConditionTrue {
 		result.RequeueAfter = 2 * time.Minute
 	}
 	patch := client.MergeFromWithOptions(obj.DeepCopy(), client.MergeFromWithOptimisticLock{})
-	if !meta.SetStatusCondition(&obj.Status.Conditions, identityCondition(obj, status, reason)) {
-		return result, nil
+	if meta.SetStatusCondition(&obj.Status.Conditions, identityCondition(obj, status, reason)) {
+		if err := r.Status().Patch(ctx, obj, patch); err != nil {
+			return result, err
+		}
 	}
-	return result, r.Status().Patch(ctx, obj, patch)
+	var verified types.UID
+	if status == metav1.ConditionTrue {
+		verified = types.UID(obj.Annotations[infrav1.NodeUIDAnnotation])
+	}
+	return r.observeCleanup(ctx, j, obj, verified, result)
 }
 
 func (r *ZStackMachineReconciler) reconcileNodeIdentity(ctx context.Context, j *machineJournal, obj *infrav1.ZStackMachine, instance c.Instance) (ctrl.Result, error) {
 	if r.Nodes == nil {
-		return r.reportIdentity(ctx, obj, metav1.ConditionUnknown, "WorkloadReaderUnavailable")
+		return r.reportIdentity(ctx, j, obj, metav1.ConditionUnknown, "WorkloadReaderUnavailable")
 	}
 	p := &j.parents
 	nodes, err := r.Nodes(ctx, &p.owner, &p.infra)
 	if err != nil {
-		return r.reportIdentity(ctx, obj, metav1.ConditionUnknown, "WorkloadReadFailed")
+		return r.reportIdentity(ctx, j, obj, metav1.ConditionUnknown, "WorkloadReadFailed")
 	}
 	// The remote API can be slow. Recheck registration, the claim, current
 	// owners and NodeRef before recording a result. Never infer a link by IP.
@@ -70,19 +76,19 @@ func (r *ZStackMachineReconciler) reconcileNodeIdentity(ctx context.Context, j *
 	}
 	var machines clusterv1.MachineList
 	if r.APIReader.List(ctx, &machines, client.InNamespace(obj.Namespace)) != nil {
-		return r.reportIdentity(ctx, obj, metav1.ConditionUnknown, "MachineReadFailed")
+		return r.reportIdentity(ctx, j, obj, metav1.ConditionUnknown, "MachineReadFailed")
 	}
 	if reason := checkMachineLinks(&p.machine, obj.Spec.ProviderID, machines.Items); reason != "" {
-		return r.reportIdentity(ctx, obj, metav1.ConditionFalse, reason)
+		return r.reportIdentity(ctx, j, obj, metav1.ConditionFalse, reason)
 	}
 	pinned, exists := obj.Annotations[infrav1.NodeUIDAnnotation]
 	if exists && pinned == "" {
-		return r.reportIdentity(ctx, obj, metav1.ConditionFalse, "NodeUIDMissing")
+		return r.reportIdentity(ctx, j, obj, metav1.ConditionFalse, "NodeUIDMissing")
 	}
 	evidence := identity.NodeEvidence{Operation: record.Intent.Operation, Instance: instance, Machine: &p.machine, InfrastructureID: obj.Spec.ProviderID, PinnedUID: types.UID(pinned)}
 	uid, reason := evidence.Verify(nodes)
 	if uid == "" {
-		return r.reportIdentity(ctx, obj, metav1.ConditionFalse, reason)
+		return r.reportIdentity(ctx, j, obj, metav1.ConditionFalse, reason)
 	}
 	if !exists {
 		// MachineNodeReference has only Name. Pin the initial Node UID on the
@@ -93,7 +99,7 @@ func (r *ZStackMachineReconciler) reconcileNodeIdentity(ctx context.Context, j *
 			return ctrl.Result{}, err
 		}
 	}
-	return r.reportIdentity(ctx, obj, metav1.ConditionTrue, reason)
+	return r.reportIdentity(ctx, j, obj, metav1.ConditionTrue, reason)
 }
 
 func checkMachineLinks(want *clusterv1.Machine, id string, machines []clusterv1.Machine) string {

@@ -78,6 +78,13 @@ func (r *ZStackMachineReconciler) deleteMachine(ctx context.Context, obj *infrav
 		}
 		return r.finishDeletion(authorized, obj, plan, vm.RetireResult{Reason: canceledCreate})
 	}
+	// A committed retirement claim resumes observation only. Never start a
+	// second cleanup against an instance that may already be recycled.
+	if r.Cleanup != nil && plan.claim == nil {
+		if done, err := r.cancelDelivery(authorized, obj, plan); err != nil || !done {
+			return ctrl.Result{RequeueAfter: clusterRetry}, err
+		}
+	}
 	return r.recycleMachine(authorized, obj, plan)
 }
 

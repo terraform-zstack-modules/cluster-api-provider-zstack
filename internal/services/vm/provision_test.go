@@ -110,7 +110,7 @@ func (j *testJournal) Load(context.Context, identity.BindingTarget) (CreateRecor
 	}
 	return j.record, nil
 }
-func (j *testJournal) CompareAndSwap(ctx context.Context, target identity.BindingTarget, before CreateRecord, next CreateState) (string, error) {
+func (j *testJournal) CompareAndSwap(ctx context.Context, target identity.BindingTarget, before CreateRecord, next CreateState, delivery DeliveryVersion) (string, error) {
 	// Both callers must pass the live binding checks before the winner
 	// changes resourceVersion. This test targets the journal CAS itself.
 	if next == Claimed && j.claimBarrier != nil {
@@ -137,7 +137,7 @@ func (j *testJournal) CompareAndSwap(ctx context.Context, target identity.Bindin
 	if err := j.api.Patch(ctx, &vm, patch); err != nil {
 		return "", err
 	}
-	j.record.State, j.record.Revision = next, vm.ResourceVersion
+	j.record.State, j.record.Revision, j.record.Delivery = next, vm.ResourceVersion, delivery
 	if next == Claimed && j.afterClaim != nil {
 		j.afterClaim()
 	}

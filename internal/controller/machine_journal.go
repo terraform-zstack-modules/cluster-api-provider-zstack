@@ -99,6 +99,11 @@ func decodeRecord(obj *infrav1.ZStackMachine) (vm.CreateRecord, error) {
 		return record, vm.ErrCreateRecord
 	}
 	canonical, err := encodeRecord(record)
+	// Older claims do not identify a delivery. They remain readable but
+	// cannot authorize cleanup of any current Secret revision.
+	if record.Delivery != (vm.DeliveryVersion{}) && (record.State != vm.Claimed || !record.Delivery.Valid()) {
+		return record, vm.ErrCreateRecord
+	}
 	if err != nil || canonical != raw {
 		return record, vm.ErrCreateRecord
 	}
@@ -145,7 +150,7 @@ func (j *machineJournal) read(ctx context.Context) (*infrav1.ZStackMachine, vm.C
 	}
 	record, err := decodeRecord(obj)
 	want := j.expected
-	want.State, want.Revision = record.State, record.Revision
+	want.State, want.Revision, want.Delivery = record.State, record.Revision, record.Delivery
 	if err != nil || record != want {
 		return nil, vm.CreateRecord{}, vm.ErrCreateInput
 	}
@@ -160,7 +165,7 @@ func (j *machineJournal) Load(ctx context.Context, t identity.BindingTarget) (vm
 	return record, err
 }
 
-func (j *machineJournal) CompareAndSwap(ctx context.Context, t identity.BindingTarget, before vm.CreateRecord, next vm.CreateState) (string, error) {
+func (j *machineJournal) CompareAndSwap(ctx context.Context, t identity.BindingTarget, before vm.CreateRecord, next vm.CreateState, delivery vm.DeliveryVersion) (string, error) {
 	claim := (before.State == vm.Prepared || before.State == vm.Rejected) && next == vm.Claimed
 	reject := before.State == vm.Claimed && next == vm.Rejected
 	if t != j.target || (!claim && !reject) {
@@ -170,7 +175,7 @@ func (j *machineJournal) CompareAndSwap(ctx context.Context, t identity.BindingT
 	if err != nil || current != before {
 		return "", vm.ErrCreateConflict
 	}
-	current.State = next
+	current.State, current.Delivery = next, delivery
 	return j.write(ctx, obj, current)
 }
 

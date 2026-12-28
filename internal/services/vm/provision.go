@@ -56,17 +56,18 @@ type CreateRecord struct {
 	Parameters       infrav1.MachineParameters
 	ConnectionSecret string
 	State            CreateState
+	Delivery         DeliveryVersion `json:",omitzero"`
 	Revision         string
 }
 
 // CreateJournal is implemented by the controller. Load must perform an
 // uncached, authorized read. CompareAndSwap checks the exact prior record,
-// target UIDs, finalizer and deletion fence, changes only State and returns
+// target UIDs, finalizer and deletion fence, changes State and the issuance reference and returns
 // the committed revision. A loser or uncertain write must return an error.
 // No transition can be authorized from a status field or a negative lookup.
 type CreateJournal interface {
 	Load(context.Context, identity.BindingTarget) (CreateRecord, error)
-	CompareAndSwap(context.Context, identity.BindingTarget, CreateRecord, CreateState) (string, error)
+	CompareAndSwap(context.Context, identity.BindingTarget, CreateRecord, CreateState, DeliveryVersion) (string, error)
 }
 
 type Provisioner struct {
@@ -140,7 +141,10 @@ func (p Provisioner) Provision(ctx context.Context, target identity.BindingTarge
 
 	// Reject local input failures before consuming the durable write permit.
 	err = p.Bindings.WithCreateBinding(ctx, target, op, func(ctx context.Context, _ c.Operation) error {
-		return p.withRequest(ctx, attempt, caps, func(c.CreateRequest, BootstrapValidity) error { return nil })
+		return p.withRequest(ctx, attempt, caps, func(_ c.CreateRequest, _ BootstrapValidity, v DeliveryVersion) error {
+			attempt.delivery = v
+			return nil
+		})
 	})
 	if err != nil {
 		return result, err
@@ -179,18 +183,23 @@ func (p *lookupProbe) LookupVM(ctx context.Context, b c.Binding) ([]c.Instance, 
 }
 
 type createAttempt struct {
-	target  identity.BindingTarget
-	record  CreateRecord
-	machine client.ObjectKey
+	target   identity.BindingTarget
+	record   CreateRecord
+	delivery DeliveryVersion
+	machine  client.ObjectKey
 }
 
 func (p Provisioner) transition(ctx context.Context, a createAttempt, state CreateState) (CreateRecord, error) {
-	revision, err := p.Journal.CompareAndSwap(ctx, a.target, a.record, state)
+	var delivery DeliveryVersion
+	if state == Claimed {
+		delivery = a.delivery
+	}
+	revision, err := p.Journal.CompareAndSwap(ctx, a.target, a.record, state, delivery)
 	if err != nil || revision == "" || revision == a.record.Revision {
 		return CreateRecord{}, ErrCreateConflict
 	}
 	want := a.record
-	want.State, want.Revision = state, revision
+	want.State, want.Revision, want.Delivery = state, revision, delivery
 	saved, err := p.Journal.Load(ctx, a.target)
 	if err != nil || saved != want {
 		return CreateRecord{}, ErrCreateConflict
@@ -238,11 +247,11 @@ func (p Provisioner) withClient(ctx context.Context, a createAttempt, run func(c
 	return callErr
 }
 
-func (p Provisioner) withRequest(ctx context.Context, a createAttempt, caps c.Capabilities, use func(c.CreateRequest, BootstrapValidity) error) error {
+func (p Provisioner) withRequest(ctx context.Context, a createAttempt, caps c.Capabilities, use func(c.CreateRequest, BootstrapValidity, DeliveryVersion) error) error {
 	spec := a.record.Parameters
 	op := a.record.Intent.Operation
 	var dispatchErr error
-	err := p.Bootstrap.WithBootstrap(ctx, op, a.machine, caps, func(data c.Bootstrap, validity BootstrapValidity) {
+	err := p.Bootstrap.withVersion(ctx, op, a.machine, caps, func(data c.Bootstrap, validity BootstrapValidity, v BootstrapVersion) {
 		request := c.CreateRequest{
 			Operation: op, Name: a.machine.Name, NetworkID: spec.NetworkID, ImageID: spec.ImageID, OfferingID: spec.OfferingID,
 			CPU: int(spec.CPU), MemoryBytes: spec.MemoryBytes, RootDiskGiB: spec.RootDiskGiB, FixedIP: a.record.Intent.FixedIP, Bootstrap: data,
@@ -251,7 +260,7 @@ func (p Provisioner) withRequest(ctx context.Context, a createAttempt, caps c.Ca
 			dispatchErr = ErrCreateInput
 			return
 		}
-		dispatchErr = use(request, validity)
+		dispatchErr = use(request, validity, DeliveryVersion{SecretUID: v.SecretUID, ResourceVersion: v.ResourceVersion, Channel: UserData})
 	})
 	if err != nil {
 		return err
@@ -262,7 +271,10 @@ func (p Provisioner) withRequest(ctx context.Context, a createAttempt, caps c.Ca
 func (p Provisioner) submit(ctx context.Context, a createAttempt) (ProvisionResult, error) {
 	var result ProvisionResult
 	err := p.withClient(ctx, a, func(ctx context.Context, compute c.Compute, caps c.Capabilities) error {
-		return p.withRequest(ctx, a, caps, func(req c.CreateRequest, validity BootstrapValidity) error {
+		return p.withRequest(ctx, a, caps, func(req c.CreateRequest, validity BootstrapValidity, delivered DeliveryVersion) error {
+			if delivered != a.record.Delivery || !delivered.Valid() {
+				return ErrBootstrapChanged
+			}
 			return p.Bindings.WithCreateBinding(ctx, a.target, a.record.Intent.Operation, func(ctx context.Context, _ c.Operation) error {
 				machine, observed, err := p.machine(ctx, a.target, a.record)
 				if err != nil || observed || machine != a.machine {
