@@ -35,7 +35,7 @@
 
 ### ZSvirt
 
-候选适配器见 [ZSphere Go SDK v1.2.0](https://github.com/terraform-zstack-modules/zsphere-sdk-go/tree/v1.2.0/pkg/client)。以 team-b 的 zsvirt-b 在 project-b 对照同一规模，独立查验镜像和网络映射。
+适配器使用 [ZSphere Go SDK v1.2.0](https://github.com/terraform-zstack-modules/zsphere-sdk-go/tree/v1.2.0/pkg/client)。以 team-b 的 zsvirt-b 在 project-b 对照同一规模，独立查验镜像和网络映射。
 
 | 逻辑授权 | 目标资源和用途 | 现场待核实项 |
 |---|---|---|
@@ -45,6 +45,13 @@
 | vm.create | 在指定项目按预分配 UUID 和关联标记提交 | 目标版本的提交和标记权限 |
 | operation.read | 在本项目按作业及实例标识回查 | 作业标识关联、异步结果及可见性 |
 | vm.retire | 销毁已确权 VM 并核对终态 | 回收策略和可见性，不能以查无结果代替终态 |
+
+连接登记方根据已核实的服务端能力显式选择一种登录方式。两种方式均要求受信 HTTPS、项目绑定的账户 UUID 和独立核验的网络及所有权证据。登录失败或 API 不可用时禁止切换方式。
+
+- 子用户使用 `NewOpen` 或 `NewLifecycleOpen`，凭据包含 `accountName`、`userName`、`password`。按会话的子用户 UUID 逐项检查 API 权限。
+- 支持普通账号角色策略的版本可使用 `NewAccountOpen` 或 `NewAccountLifecycleOpen`。为项目分配独立普通账号，凭据仅含 `accountName` 和 `password`。每次分派前按登录返回的账户 UUID 回读唯一、启用的 `Normal` 账号，并以该会话无参数请求 `GET /zstack/v1/identities/role/policy-actions`。禁止使用 `showAllPolicies=true` 的可分配权限目录作为授权证据。
+
+普通账号的登记至少包含 [AccountAPIs](../../internal/cloud/zsvirt/capabilities.go) 按用途列出的完整 API 类名。逐项核对当前绑定角色的策略，接受精确类名、同包 `.*` 和按包边界递归的 `.**`。缺权拒绝分派。角色或策略缺失、全局授权、排除语句、带资源条件或无法解析的策略均视为证据不足。策略命中只证明所列 API 的授权。管理员还须独立核验角色未超出批准范围、身份隔离、作业可见性、标签保护和独占 UUID。仅有可编辑标签不能放行。回收时从 VM 的 `allVolumes` 获取根盘，再分别检查 VM 与根盘归属，仍需单独满足回收策略。
 
 ZSvirt 入口若限制引导标签，须阻止该组合。备用介质需单独验证。Cloud 的网络证据不能转用于 ZSvirt。两端都不默认授予彻底清除、删除共享网络或镜像、修改外部存储的权限。开放真实回收前由产品和运维确认回收策略及授权范围。
 

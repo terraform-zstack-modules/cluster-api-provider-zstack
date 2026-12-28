@@ -52,7 +52,8 @@ const (
 
 type secrets struct {
 	client.Reader
-	ca []byte
+	ca      []byte
+	account bool
 }
 
 func (r secrets) Get(_ context.Context, k client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
@@ -60,6 +61,8 @@ func (r secrets) Get(_ context.Context, k client.ObjectKey, obj client.Object, _
 	secret.ObjectMeta = metav1.ObjectMeta{Name: k.Name, Namespace: k.Namespace, UID: types.UID(k.Name), ResourceVersion: "1"}
 	if k.Name == "ca" {
 		secret.Data = map[string][]byte{"ca.crt": r.ca}
+	} else if r.account {
+		secret.Data = map[string][]byte{"credentials": []byte(accountSecret)}
 	} else {
 		secret.Data = map[string][]byte{"credentials": []byte(`{"accountName":"demo","userName":"sub","password":"synthetic"}`)}
 	}
@@ -69,6 +72,7 @@ func (r secrets) Get(_ context.Context, k client.ObjectKey, obj client.Object, _
 type fixture struct {
 	wrongHost, redirectLogin, logoutObject bool
 	profile                                Profile
+	account                                *accountFixture
 	permission                             map[string]string
 	network                                string
 	extra                                  http.HandlerFunc
@@ -93,26 +97,35 @@ func newFixture() *fixture {
 	return f
 }
 
+func (f *fixture) subUserLogin(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	if f.redirectLogin {
+		http.Redirect(w, r, "https://other.invalid/private", http.StatusFound)
+		return
+	}
+	var body map[string]map[string]string
+	if json.NewDecoder(r.Body).Decode(&body) != nil {
+		t.Error("invalid login payload")
+	}
+	fields := body["logInByUser"]
+	if len(body) != 1 || len(fields) != 3 || fields["accountName"] != "demo" || fields["userName"] != "sub" ||
+		fields["password"] != fmt.Sprintf("%x", sha512.Sum512([]byte("synthetic"))) || r.Header.Get("Authorization") != "" {
+		t.Error("expected only account name, user name and password digest")
+	}
+	_, _ = fmt.Fprintf(w, `{"inventory":{"uuid":%q,"accountUuid":%q,"userUuid":%q,"createDate":"Jan 2, 2025 3:04:05 PM","expiredDate":"2025-01-02T10:00:00Z"}}`, sessionID, accountID, userID)
+}
+
 func (f *fixture) serve(t *testing.T, w http.ResponseWriter, r *http.Request) {
 	if r.TLS == nil {
 		t.Error("cleartext request")
 	}
+	if f.account != nil && r.Method == http.MethodPut {
+		f.logins.Add(1)
+		f.account.login(t, w, r)
+		return
+	}
 	if r.Method == http.MethodPut && r.URL.Path == api+"accounts/users/login" {
 		f.logins.Add(1)
-		if f.redirectLogin {
-			http.Redirect(w, r, "https://other.invalid/private", http.StatusFound)
-			return
-		}
-		var body map[string]map[string]string
-		if json.NewDecoder(r.Body).Decode(&body) != nil {
-			t.Error("invalid login payload")
-		}
-		fields := body["logInByUser"]
-		if len(body) != 1 || len(fields) != 3 || fields["accountName"] != "demo" || fields["userName"] != "sub" ||
-			fields["password"] != fmt.Sprintf("%x", sha512.Sum512([]byte("synthetic"))) || r.Header.Get("Authorization") != "" {
-			t.Error("expected only account name, user name and password digest")
-		}
-		_, _ = fmt.Fprintf(w, `{"inventory":{"uuid":%q,"accountUuid":%q,"userUuid":%q,"createDate":"Jan 2, 2025 3:04:05 PM","expiredDate":"2025-01-02T10:00:00Z"}}`, sessionID, accountID, userID)
+		f.subUserLogin(t, w, r)
 		return
 	}
 	if r.Header.Get("Authorization") != "OAuth "+sessionID || r.Header.Get("X-Session-Id") != sessionID {
@@ -132,6 +145,20 @@ func (f *fixture) serve(t *testing.T, w http.ResponseWriter, r *http.Request) {
 		}
 		if err := json.NewEncoder(w).Encode(map[string]any{"inventory": f.permission}); err != nil {
 			t.Error("cannot send response")
+		}
+	case "GET " + api + "accounts":
+		if f.account == nil || r.URL.Query().Get("q") != "uuid="+accountID {
+			t.Error("wrong account query")
+			return
+		}
+		_, _ = fmt.Fprint(w, f.account.self)
+	case "GET " + api + "identities/role/policy-actions":
+		if f.account == nil || r.URL.RawQuery != "" {
+			t.Error("wrong policy source")
+			return
+		}
+		if err := json.NewEncoder(w).Encode(f.account.policy); err != nil {
+			t.Error(err)
 		}
 	case "GET " + api + "l3-networks":
 		if r.URL.Query().Get("q") != "uuid="+networkID {
@@ -170,13 +197,17 @@ func (f *fixture) connect(t *testing.T) (*identity.Pool, identity.Request) {
 	if f.wrongHost {
 		reg.Endpoint = strings.Replace(srv.URL, "127.0.0.1", "localhost", 1)
 	}
-	open := NewOpen(func(_ context.Context, actual c.Scope, account, network string) Profile {
+	resolve := func(_ context.Context, actual c.Scope, account, network string) Profile {
 		if actual != scope || account != accountID || network != networkID {
 			return Profile{}
 		}
 		return f.profile
-	})
-	pool, err := identity.NewPool(secrets{ca: ca}, func(context.Context, identity.Request) (identity.Registration, error) { return reg, nil }, open, 5*time.Second)
+	}
+	open := NewOpen(resolve)
+	if f.account != nil {
+		open = NewAccountLifecycleOpen(resolve, Retirement{})
+	}
+	pool, err := identity.NewPool(secrets{ca: ca, account: f.account != nil}, func(context.Context, identity.Request) (identity.Registration, error) { return reg, nil }, open, 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,4 +315,109 @@ func TestLogoutEmptyObject(t *testing.T) {
 	f.logoutObject = true
 	f.profile.ProtectedBindings = false
 	f.assertBlocked(t, identity.ErrPermissionUnknown)
+}
+
+const accountSecret = `{"accountName":"demo","password":"synthetic"}`
+
+type accountFixture struct {
+	self   string
+	policy accountPolicies
+}
+
+func newAccountFixture() *fixture {
+	f := newFixture()
+	f.profile.APIs = AccountAPIs()
+	f.account = &accountFixture{
+		self: fmt.Sprintf(`{"inventories":[{"uuid":%q,"type":"Normal","state":"Enabled"}],"total":1}`, accountID),
+		policy: accountPolicies{
+			Roles:    []struct{ UUID, Type string }{{otherID, "Predefined"}, {userID, "Customized"}},
+			Policies: []string{".header.vm.**", ".header.tag.*", ".header.identity.**", ".header.image.APIQueryImageMsg", ".header.configuration.APIQueryInstanceOfferingMsg", ".header.network.l3.APIQueryL3NetworkMsg"},
+		},
+	}
+	return f
+}
+
+func (*accountFixture) login(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	t.Helper()
+	var body map[string]map[string]string
+	if r.URL.Path != api+"accounts/login" || json.NewDecoder(r.Body).Decode(&body) != nil {
+		t.Error("wrong account login")
+		return
+	}
+	fields := body["logInByAccount"]
+	if len(body) != 1 || len(fields) != 2 || fields["accountName"] != "demo" || fields["password"] != fmt.Sprintf("%x", sha512.Sum512([]byte("synthetic"))) || r.Header.Get("Authorization") != "" {
+		t.Error("unexpected account credentials")
+	}
+	_, _ = fmt.Fprintf(w, `{"inventory":{"uuid":%q,"accountUuid":%q}}`, sessionID, accountID)
+}
+
+func TestExplicitAccountLogin(t *testing.T) {
+	for _, raw := range []string{
+		`{"accountName":"demo","password":"synthetic","userName":""}`,
+		`{"accountName":"demo","password":"synthetic","userName":"sub"}`,
+		`{"accountName":"demo","password":"synthetic","password":"other"}`,
+		`{"accountName":"demo","password":""}`,
+	} {
+		if _, body := loginRequest([]byte(raw), true); body != nil {
+			t.Fatal("accepted ambiguous account credentials")
+		}
+	}
+	if _, body := loginRequest([]byte(accountSecret), false); body != nil {
+		t.Fatal("fell back from sub-user mode")
+	}
+}
+
+func TestAccountRecheck(t *testing.T) {
+	f := newAccountFixture()
+	request := f.request()
+	f.extra = func(w http.ResponseWriter, r *http.Request) {
+		checkCreate(t, r, request)
+		_, _ = fmt.Fprintf(w, `{"inventory":{"uuid":%q}}`, machineID)
+	}
+	pool, req := f.connect(t)
+	err := pool.WithSession(t.Context(), req, func(ctx context.Context, s c.Compute) {
+		if s.CreateVM(ctx, request).Outcome() != c.Completed {
+			t.Fatal("account create failed")
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.account.policy.Policies[0] = ".header.vm.APICreateVmInstanceMsg"
+	err = pool.WithSession(t.Context(), req, func(context.Context, c.Compute) { t.Error("used stale authorization") })
+	if err != identity.ErrPermissionDenied || f.logins.Load() != 1 || f.logouts.Load() != 1 || f.writes.Load() != 1 {
+		t.Fatalf("unexpected recheck: %v", err)
+	}
+}
+
+func TestAccountRejectUnproven(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*fixture)
+		want   error
+	}{
+		{"foreign account", func(f *fixture) { f.account.self = strings.Replace(f.account.self, accountID, otherID, 1) }, identity.ErrProjectMismatch},
+		{"admin", func(f *fixture) { f.account.self = strings.Replace(f.account.self, "Normal", "SystemAdmin", 1) }, identity.ErrPermissionDenied},
+		{"disabled", func(f *fixture) { f.account.self = strings.Replace(f.account.self, "Enabled", "Disabled", 1) }, identity.ErrPermissionDenied},
+		{"no roles", func(f *fixture) { f.account.policy.Roles = nil }, identity.ErrPermissionUnknown},
+		{"no policies", func(f *fixture) { f.account.policy.Policies = nil }, identity.ErrPermissionUnknown},
+		{"bad role", func(f *fixture) { f.account.policy.Roles[0].Type = "Unknown" }, identity.ErrPermissionUnknown},
+		{"missing required", func(f *fixture) { f.profile.APIs[c.OperationRead] = f.profile.APIs[c.OperationRead][:1] }, identity.ErrPermissionUnknown},
+		{"wildcard request", func(f *fixture) {
+			f.profile.APIs[c.ScopeRead] = append(f.profile.APIs[c.ScopeRead], "org.zstack.header.vm.*")
+		}, identity.ErrPermissionUnknown},
+		{"exclude", func(f *fixture) {
+			f.account.policy.Policies = append(f.account.policy.Policies, "Exclude: .header.vm.APICreateVmInstanceMsg")
+		}, identity.ErrPermissionUnknown},
+		{"conditional", func(f *fixture) { f.account.policy.Policies[0] = ".header.vm.** -> " + machineID }, identity.ErrPermissionUnknown},
+		{"global", func(f *fixture) { f.account.policy.Policies[0] = ".header.**" }, identity.ErrPermissionUnknown},
+		{"package boundary", func(f *fixture) { f.account.policy.Policies[0] = ".header.v.**" }, identity.ErrPermissionDenied},
+		{"nonrecursive", func(f *fixture) { f.account.policy.Policies[2] = ".header.identity.*" }, identity.ErrPermissionDenied},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAccountFixture()
+			tc.change(f)
+			f.assertBlocked(t, tc.want)
+		})
+	}
 }

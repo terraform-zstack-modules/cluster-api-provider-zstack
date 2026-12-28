@@ -30,8 +30,11 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+
+	strict "sigs.k8s.io/json"
 
 	c "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/contracts"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/identity"
@@ -63,6 +66,7 @@ type session struct {
 	endpoint          string
 	scope             c.Scope
 	resolve           Resolve
+	accountMode       bool
 	id, account, user string
 	// Pool serializes a fresh preflight and one synchronous dispatch.
 	caps c.Capabilities
@@ -71,38 +75,80 @@ type session struct {
 func (*session) String() string   { return "[redacted]" }
 func (*session) GoString() string { return "[redacted]" }
 
+const stateEnabled = "Enabled"
+
 var uuid = regexp.MustCompile("^[0-9a-f]{32}$")
 
 // NewOpen supplies identity.NewPool with the ZSphere login flow. Credentials
 // are JSON with accountName, userName and password for a project sub-user.
 func NewOpen(resolve Resolve) identity.Open {
+	return newOpen(resolve, false)
+}
+
+// NewAccountOpen is only for verified project-dedicated Normal accounts.
+// An unsupported sub-user API must never trigger an account login fallback.
+func NewAccountOpen(resolve Resolve) identity.Open {
+	return newOpen(resolve, true)
+}
+
+// NewAccountLifecycleOpen enables the same retirement controls for Normal accounts.
+func NewAccountLifecycleOpen(resolve Resolve, controls Retirement) identity.Open {
+	open := NewAccountOpen(resolve)
+	return func(ctx context.Context, reg identity.Registration, client *http.Client, credentials identity.Credentials) (identity.Session, error) {
+		login, err := open(ctx, reg, client, credentials)
+		if err != nil {
+			return login, err
+		}
+		return &lifecycle{session: login.(*session), controls: controls}, nil
+	}
+}
+
+func loginRequest(raw []byte, accountMode bool) (string, map[string]map[string]string) {
+	if accountMode {
+		var login struct {
+			AccountName string `json:"accountName"`
+			Password    string `json:"password"`
+		}
+		problems, err := strict.UnmarshalStrict(raw, &login)
+		if err != nil || len(problems) != 0 || strings.TrimSpace(login.AccountName) == "" || login.Password == "" {
+			return "", nil
+		}
+		return "accounts/login", map[string]map[string]string{"logInByAccount": {
+			"accountName": login.AccountName, "password": fmt.Sprintf("%x", sha512.Sum512([]byte(login.Password))),
+		}}
+	}
+	var login param.LogInByUserDetailParam
+	if json.Unmarshal(raw, &login) != nil || login.AccountName == "" || login.UserName == "" || login.Password == "" {
+		return "", nil
+	}
+	// SDK v1.2.0 always emits accountUuid. Send only the named account.
+	return "accounts/users/login", map[string]map[string]string{"logInByUser": {
+		"accountName": login.AccountName, "userName": login.UserName, "password": fmt.Sprintf("%x", sha512.Sum512([]byte(login.Password))),
+	}}
+}
+
+func newOpen(resolve Resolve, accountMode bool) identity.Open {
 	return func(ctx context.Context, reg identity.Registration, client *http.Client, credentials identity.Credentials) (identity.Session, error) {
 		if resolve == nil || client == nil || !strings.HasPrefix(reg.Endpoint, "https://") ||
 			reg.Scope.Platform != c.ZSvirt || !reg.VersionVerified {
 			return nil, identity.ErrTargetDenied
 		}
-		s := &session{client: client, endpoint: strings.TrimSuffix(reg.Endpoint, "/"), scope: reg.Scope, resolve: resolve}
+		s := &session{client: client, endpoint: strings.TrimSuffix(reg.Endpoint, "/"), scope: reg.Scope, resolve: resolve, accountMode: accountMode}
 		var err error
-		s.sdk, err = managementClient(s.endpoint, client)
+		s.sdk, err = managementClient(s.endpoint, client, accountMode)
 		if err != nil {
 			return nil, err
 		}
-		var login param.LogInByUserDetailParam
 		raw := credentials.Bytes()
 		defer clear(raw)
-		if json.Unmarshal(raw, &login) != nil || login.AccountName == "" || login.UserName == "" || login.Password == "" {
+		path, body := loginRequest(raw, accountMode)
+		if body == nil {
 			return nil, identity.ErrLoginFailed
 		}
-		// SDK v1.2.0 always emits accountUuid. Send only the named
-		// account to avoid ambiguous identification on this login path.
-		body := map[string]map[string]string{"logInByUser": {
-			"accountName": login.AccountName, "userName": login.UserName,
-			"password": fmt.Sprintf("%x", sha512.Sum512([]byte(login.Password))),
-		}}
 		var result struct {
 			Inventory struct{ UUID, AccountUUID, UserUUID string }
 		}
-		reason, trustErr := s.exchange(ctx, http.MethodPut, "accounts/users/login", body, &result)
+		reason, trustErr := s.exchange(ctx, http.MethodPut, path, body, &result)
 		if trustErr != nil {
 			return nil, trustErr
 		}
@@ -113,7 +159,7 @@ func NewOpen(resolve Resolve) identity.Open {
 			return nil, identity.ErrLoginFailed
 		}
 		s.id, s.account, s.user = result.Inventory.UUID, result.Inventory.AccountUUID, result.Inventory.UserUUID
-		if !uuid.MatchString(s.account) || !uuid.MatchString(s.user) {
+		if !uuid.MatchString(s.account) || (accountMode && s.user != "") || (!accountMode && !uuid.MatchString(s.user)) {
 			return s, identity.ErrLoginFailed
 		}
 		s.sdk.LoadSession(s.id)
@@ -204,7 +250,7 @@ func (s *session) exchange(ctx context.Context, method, path string, payload, ou
 // The SDK requires a concrete transport and enforces its own origin and
 // redirect checks. Preserve the pool's isolated CA and TLS policy, and
 // never retain a password for relogin or automatically replay a write.
-func managementClient(endpoint string, hc *http.Client) (*sdk.ZSClient, error) {
+func managementClient(endpoint string, hc *http.Client, accountMode bool) (*sdk.ZSClient, error) {
 	u, err := url.Parse(endpoint)
 	cloner, ok := hc.Transport.(interface{ Clone() *http.Transport })
 	if err != nil || !ok || u.Scheme != "https" || u.Hostname() == "" || u.Path != "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
@@ -227,6 +273,9 @@ func managementClient(endpoint string, hc *http.Client) (*sdk.ZSClient, error) {
 		host = "[" + host + "]"
 	}
 	cfg := sdk.NewZSConfig(host, port, "zstack").LoginAccountUser("", "", "").WithAPITransport("https", tr).RetryTimes(0)
+	if accountMode {
+		cfg.LoginAccount("", "")
+	}
 	return sdk.NewZSClient(cfg), nil
 }
 
@@ -262,6 +311,9 @@ func decodeResponse(resp *http.Response, out any) c.Reason {
 var grants = [...]c.Permission{c.ScopeRead, c.CatalogUse, c.BootstrapDeliver, c.VMCreate, c.OperationRead, c.VMRetire}
 
 func (s *session) permissions(ctx context.Context, p Profile) (map[c.Permission]c.Decision, c.Reason) {
+	if s.accountMode {
+		return s.accountPermissions(ctx, p)
+	}
 	var names []string
 	for _, grant := range grants {
 		if len(p.APIs[grant]) == 0 {
@@ -352,7 +404,7 @@ func (s *session) Capabilities(ctx context.Context, scope c.Scope, network strin
 	}
 	caps := c.Capabilities{Scope: scope, NetworkID: network, Permissions: grantsByAction, TaskQuery: c.Allowed,
 		Network: c.Denied, BootstrapDelivery: c.Denied, MaxBootstrapBytes: profile.MaxBootstrapBytes}
-	if nets[0].State == "Enabled" {
+	if nets[0].State == stateEnabled {
 		for _, service := range nets[0].NetworkServices {
 			if service.L3NetworkUuid != network || service.NetworkServiceProviderUuid == "" {
 				continue
@@ -370,4 +422,110 @@ func (s *session) Capabilities(ctx context.Context, scope c.Scope, network strin
 	}
 	caps.Permissions = maps.Clone(grantsByAction)
 	return caps, c.NoFailure
+}
+
+// AccountAPIs returns the minimum API set for the account-based project
+// profile. A resolver may require additional APIs but may not omit these.
+func AccountAPIs() map[c.Permission][]string {
+	const header = "org.zstack.header."
+	const create = header + "vm.APICreateVmInstanceMsg"
+	return map[c.Permission][]string{
+		c.ScopeRead:        {header + "identity.APIQueryAccountMsg", header + "identity.role.api.APIGetRolePolicyActionsMsg"},
+		c.CatalogUse:       {header + "image.APIQueryImageMsg", header + "configuration.APIQueryInstanceOfferingMsg", header + "network.l3.APIQueryL3NetworkMsg"},
+		c.BootstrapDeliver: {create}, c.VMCreate: {create},
+		c.OperationRead: {header + "vm.APIQueryVmInstanceMsg", header + "identity.APIQueryAccountResourceRefMsg", header + "tag.APIQueryUserTagMsg"},
+		c.VMRetire:      {header + "vm.APIDestroyVmInstanceMsg"},
+	}
+}
+
+type accountPolicies struct {
+	Roles    []struct{ UUID, Type string }
+	Policies []string
+}
+
+var (
+	policyPattern = regexp.MustCompile(`^(\.[A-Za-z0-9_]+)+\.(API[A-Za-z0-9_]+Msg|\*\*?)$`)
+	apiName       = regexp.MustCompile(`^org\.zstack(\.[A-Za-z0-9_]+)+\.API[A-Za-z0-9_]+Msg$`)
+)
+
+func (a accountPolicies) actions() map[string]bool {
+	if len(a.Roles) == 0 || len(a.Policies) == 0 {
+		return nil
+	}
+	for _, role := range a.Roles {
+		if !uuid.MatchString(role.UUID) || (role.Type != "Predefined" && role.Type != "Customized") {
+			return nil
+		}
+	}
+	allow := make(map[string]bool, len(a.Policies))
+	for _, pattern := range a.Policies {
+		// Exclude and resource-qualified statements cannot prove unconditional access.
+		if !policyPattern.MatchString(pattern) || pattern == ".header.**" {
+			return nil
+		}
+		allow[pattern] = true
+	}
+	return allow
+}
+
+// ZSvirt PolicyUtils matches * within one package and ** recursively.
+func matchesAction(allow map[string]bool, name string) bool {
+	short := strings.TrimPrefix(name, "org.zstack")
+	pkg := short[:strings.LastIndexByte(short, '.')]
+	if allow[short] || allow[pkg+".*"] {
+		return true
+	}
+	for pkg != "" {
+		if allow[pkg+".**"] {
+			return true
+		}
+		pkg = pkg[:strings.LastIndexByte(pkg, '.')]
+	}
+	return false
+}
+
+func (s *session) accountPermissions(ctx context.Context, p Profile) (map[c.Permission]c.Decision, c.Reason) {
+	type account struct{ UUID, Type, State string }
+	rows, reason := query[account](ctx, s, "accounts", "uuid="+s.account)
+	if reason != c.NoFailure {
+		return nil, reason
+	}
+	if len(rows) != 1 || rows[0].UUID != s.account {
+		return nil, c.ScopeMismatch
+	}
+	if rows[0].Type != "Normal" || rows[0].State != stateEnabled {
+		return nil, c.PermissionDenied
+	}
+	var result accountPolicies
+	// No showAllPolicies: that endpoint variant lists assignable actions,
+	// not the currently authenticated account's attached policies.
+	if reason = s.call(ctx, http.MethodGet, "identities/role/policy-actions", nil, &result); reason != c.NoFailure {
+		return nil, reason
+	}
+	return result.check(p)
+}
+
+func (a accountPolicies) check(p Profile) (map[c.Permission]c.Decision, c.Reason) {
+	allow := a.actions()
+	if allow == nil {
+		return nil, c.PermissionUnknown
+	}
+	decisions := make(map[c.Permission]c.Decision, len(grants))
+	for grant, minimum := range AccountAPIs() {
+		for _, required := range minimum {
+			if !slices.Contains(p.APIs[grant], required) {
+				return nil, c.PermissionUnknown
+			}
+		}
+		for _, name := range p.APIs[grant] {
+			if !apiName.MatchString(name) {
+				return nil, c.PermissionUnknown
+			}
+			if !matchesAction(allow, name) {
+				return nil, c.PermissionDenied
+			}
+		}
+		decisions[grant] = c.Allowed
+	}
+	return decisions, c.NoFailure
 }
