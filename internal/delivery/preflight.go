@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/contracts"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/network"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/webhook"
@@ -49,6 +50,8 @@ type Request struct {
 }
 
 type Pool struct {
+	CPU         int32  `json:"cpu,omitempty"`
+	MemoryBytes int64  `json:"memoryBytes,omitempty"`
 	Replicas    int32  `json:"replicas"`
 	Offering    string `json:"offering"`
 	RootDiskGiB int32  `json:"rootDiskGiB"`
@@ -96,6 +99,8 @@ type Approvals struct {
 }
 
 type Shape struct {
+	CPU         int32  `json:"cpu,omitempty"`
+	MemoryBytes int64  `json:"memoryBytes,omitempty"`
 	Offering    string `json:"offering"`
 	RootDiskGiB int32  `json:"rootDiskGiB"`
 }
@@ -109,7 +114,18 @@ type NetworkApproval struct {
 	UDP4789Verified bool            `json:"udp4789Verified"`
 }
 
+const externalTCP = "ExternalTCP"
+
+func validExternalID(id string) bool {
+	return hashPattern.MatchString("sha256:"+id) && strings.Trim(id, "0") != ""
+}
+
 type EndpointApproval struct {
+	ExternalID  string `json:"externalID,omitempty"`
+	Mode        string `json:"mode,omitempty"`
+	Reserved    string `json:"reserved,omitempty"`
+	PassThrough bool   `json:"passThrough,omitempty"`
+
 	ID                 string `json:"id"`
 	Host               string `json:"host"`
 	Exclusive          bool   `json:"exclusive"`
@@ -152,7 +168,7 @@ func (r Request) checkScope(a Approvals) *FieldError {
 		return &FieldError{namespaceField, scopeMismatch}
 	case len(validation.IsDNS1123Label(r.Name)) != 0 || r.Name != a.Name:
 		return &FieldError{"name", scopeMismatch}
-	case r.Platform != string(contracts.Cloud) || r.Platform != a.Platform:
+	case r.Platform != a.Platform || (r.Platform != string(contracts.Cloud) && (r.Platform != string(contracts.ZSvirt) || r.Endpoint.Mode != externalTCP)):
 		return &FieldError{platformField, combination}
 	case !safeProject.MatchString(r.Project) || r.Project != a.Project:
 		return &FieldError{projectField, scopeMismatch}
@@ -165,7 +181,7 @@ func (r Request) checkScope(a Approvals) *FieldError {
 
 func (r Request) checkAddress(a Approvals, scope contracts.Scope) *FieldError {
 	e, n := a.Endpoint, a.Network
-	if r.Endpoint.Mode != "firstControlPlane" {
+	if r.Endpoint.Mode != externalTCP && (r.Endpoint.Mode != "firstControlPlane" || e.Mode != "" && e.Mode != r.Endpoint.Mode) {
 		return &FieldError{"endpoint.mode", combination}
 	}
 	if !cloudID.MatchString(r.Network.ID) {
@@ -175,7 +191,12 @@ func (r Request) checkAddress(a Approvals, scope contracts.Scope) *FieldError {
 		Endpoint: clusterv1.APIEndpoint{Host: r.Endpoint.Host, Port: r.Endpoint.Port}, ManagementCIDR: n.ManagementCIDR,
 		NodeCIDR: r.Network.NodeCIDR, PodCIDR: r.Network.PodCIDR, ServiceCIDR: r.Network.ServiceCIDR,
 		Exclusive: e.Exclusive, RouteVerified: e.RouteVerified, SANVerified: e.SANVerified, StaticIPAllowed: e.StaticIPAllowed, ValidUntil: a.ValidUntil}
-	if issue := network.ValidatePlan(res, n.Ranges); !issue.Ready() {
+	if r.Endpoint.Mode == externalTCP {
+		g := cloud.Grant{Target: cloud.Target{Key: res.Key, Address: e.Host}, Reserved: e.Reserved, ManagementCIDR: n.ManagementCIDR, NodeCIDR: r.Network.NodeCIDR, PodCIDR: r.Network.PodCIDR, ServiceCIDR: r.Network.ServiceCIDR}
+		if e.Mode != externalTCP || e.StaticIPAllowed || !e.PassThrough || !e.Exclusive || !e.RouteVerified || !e.SANVerified || strings.TrimSpace(e.ID) == "" || r.Endpoint.Port != 6443 || g.ValidateRanges(n.Ranges) != contracts.NoFailure {
+			return &FieldError{hostField, unverified}
+		}
+	} else if issue := network.ValidatePlan(res, n.Ranges); !issue.Ready() {
 		return &FieldError{issue.Field, issue.Reason}
 	}
 	if r.Endpoint.Host != e.Host {
@@ -222,8 +243,15 @@ func (r Request) checkRelease(a Approvals, scope contracts.Scope) *FieldError {
 	return nil
 }
 
-func (p Pool) checkShape(field string, shape Shape, minimumBytes int64) *FieldError {
-	if !cloudID.MatchString(p.Offering) || p.Offering != shape.Offering {
+func (p Pool) checkShape(field string, shape Shape, minimumBytes int64, inline bool) *FieldError {
+	if p.CPU != shape.CPU || p.MemoryBytes != shape.MemoryBytes || p.Offering != shape.Offering {
+		return &FieldError{field + ".offering", "OfferingUnverified"}
+	}
+	if p.Offering == "" && inline {
+		if p.CPU < 1 || p.MemoryBytes < 1 {
+			return &FieldError{field + ".cpu", "InvalidShape"}
+		}
+	} else if !cloudID.MatchString(p.Offering) || p.CPU != 0 || p.MemoryBytes != 0 {
 		return &FieldError{field + ".offering", "OfferingUnverified"}
 	}
 	if p.RootDiskGiB != shape.RootDiskGiB || int64(p.RootDiskGiB)<<30 < minimumBytes {
@@ -244,20 +272,20 @@ func Preflight(ctx context.Context, r Request, a Approvals) (map[string]string, 
 	if list := webhook.ValidateReplicas(r.ControlPlane.Replicas, r.Workers.Replicas, a.WorkerCapacity); len(list) != 0 {
 		return nil, &FieldError{list[0].Field, list[0].Detail}
 	}
-	scope := contracts.Scope{Platform: contracts.Cloud, Namespace: r.Namespace, ConnectionID: a.ConnectionID, Project: r.Project}
+	scope := contracts.Scope{Platform: contracts.Platform(r.Platform), Namespace: r.Namespace, ConnectionID: a.ConnectionID, Project: r.Project}
 	if issue := r.checkAddress(a, scope); issue != nil {
 		return nil, issue
 	}
 	if issue := r.checkRelease(a, scope); issue != nil {
 		return nil, issue
 	}
-	if issue := r.ControlPlane.checkShape("controlPlane", a.ControlPlane, a.Artifact.BuildOutput.VirtualBytes); issue != nil {
+	if issue := r.ControlPlane.checkShape("controlPlane", a.ControlPlane, a.Artifact.BuildOutput.VirtualBytes, r.Endpoint.Mode == externalTCP); issue != nil {
 		return nil, issue
 	}
-	if issue := r.Workers.checkShape("workers", a.Workers, a.Artifact.BuildOutput.VirtualBytes); issue != nil {
+	if issue := r.Workers.checkShape("workers", a.Workers, a.Artifact.BuildOutput.VirtualBytes, r.Endpoint.Mode == externalTCP); issue != nil {
 		return nil, issue
 	}
-	return map[string]string{
+	vars := map[string]string{
 		"CLUSTER_NAME": r.Name, "NAMESPACE": r.Namespace, "KUBERNETES_VERSION": r.KubernetesVersion,
 		"CONTROL_PLANE_MACHINE_COUNT": strconv.Itoa(int(r.ControlPlane.Replicas)), "WORKER_MACHINE_COUNT": strconv.Itoa(int(r.Workers.Replicas)),
 		"POD_CIDR": r.Network.PodCIDR, "SERVICE_CIDR": r.Network.ServiceCIDR,
@@ -265,5 +293,12 @@ func Preflight(ctx context.Context, r Request, a Approvals) (map[string]string, 
 		"ZSTACK_NETWORK_ID": r.Network.ID, "ZSTACK_ENDPOINT_HOST": r.Endpoint.Host, "ZSTACK_NODE_RELEASE": r.NodeRelease, "ZSTACK_IMAGE_ID": a.ImageID,
 		"ZSTACK_CP_OFFERING": r.ControlPlane.Offering, "ZSTACK_CP_DISK_GIB": strconv.Itoa(int(r.ControlPlane.RootDiskGiB)),
 		"ZSTACK_WORKER_OFFERING": r.Workers.Offering, "ZSTACK_WORKER_DISK_GIB": strconv.Itoa(int(r.Workers.RootDiskGiB)),
-	}, nil
+	}
+	for prefix, p := range map[string]Pool{"ZSTACK_CP": r.ControlPlane, "ZSTACK_WORKER": r.Workers} {
+		if p.Offering == "" {
+			vars[prefix+"_CPU"] = strconv.Itoa(int(p.CPU))
+			vars[prefix+"_MEMORY_BYTES"] = strconv.FormatInt(p.MemoryBytes, 10)
+		}
+	}
+	return vars, nil
 }

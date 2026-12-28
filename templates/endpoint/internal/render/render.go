@@ -59,7 +59,7 @@ func Render(template []byte, vars map[string]string, platform c.Platform) ([]byt
 	if hex.EncodeToString(sum[:]) != base || (platform != c.Cloud && platform != c.ZSvirt) {
 		return nil, errTemplate
 	}
-	data, err := kubeadm.Render(template, vars)
+	data, err := kubeadm.RenderExternal(template, vars)
 	if err != nil {
 		return nil, err
 	}

@@ -18,6 +18,7 @@ limitations under the License.
 package kubeadm
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -39,6 +40,16 @@ var scalar = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
 // Render expects the shipped template and trusted, preflighted variables.
 // The data source is a verified platform capability, never a client default.
 func Render(template []byte, vars map[string]string) ([]byte, error) {
+	return render(template, vars, false)
+}
+
+// RenderExternal permits explicit sizing only for the approved external
+// template. The caller verifies its exact digest before selecting this path.
+func RenderExternal(template []byte, vars map[string]string) ([]byte, error) {
+	return render(template, vars, true)
+}
+
+func render(template []byte, vars map[string]string, external bool) ([]byte, error) {
 	if vars[source] != "zstack" {
 		return nil, errors.New("unverified ZSTACK_DATASOURCE")
 	}
@@ -54,10 +65,14 @@ func Render(template []byte, vars map[string]string) ([]byte, error) {
 			return nil, fmt.Errorf("invalid %s", key)
 		}
 	}
-	for _, key := range []string{"ZSTACK_NETWORK_ID", "ZSTACK_IMAGE_ID", "ZSTACK_CP_OFFERING", "ZSTACK_WORKER_OFFERING"} {
+	for _, key := range []string{"ZSTACK_NETWORK_ID", "ZSTACK_IMAGE_ID"} {
 		if !uuid.MatchString(vars[key]) {
 			return nil, fmt.Errorf("invalid %s", key)
 		}
+	}
+	template, err := sizing(template, vars, external)
+	if err != nil {
+		return nil, err
 	}
 	name := vars["CLUSTER_NAME"]
 	if len(validation.IsDNS1123Label(name)) != 0 ||
@@ -87,4 +102,28 @@ func Render(template []byte, vars map[string]string) ([]byte, error) {
 		return nil, err
 	}
 	return out, nil
+}
+
+func positive(s string, bits int) bool {
+	n, err := strconv.ParseInt(s, 10, bits)
+	return err == nil && n > 0 && strconv.FormatInt(n, 10) == s
+}
+
+func sizing(template []byte, vars map[string]string, external bool) ([]byte, error) {
+	for _, prefix := range []string{"ZSTACK_CP", "ZSTACK_WORKER"} {
+		offering := vars[prefix+"_OFFERING"]
+		cpu, mem := vars[prefix+"_CPU"], vars[prefix+"_MEMORY_BYTES"]
+		if cpu == "" && mem == "" && uuid.MatchString(offering) {
+			continue
+		}
+		if !external || offering != "" || !positive(cpu, 32) || !positive(mem, 64) {
+			return nil, errors.New("invalid machine sizing")
+		}
+		line := []byte(`      offeringID: "` + "${" + prefix + `_OFFERING}"`)
+		if bytes.Count(template, line) != 1 {
+			return nil, errors.New("unexpected sizing template")
+		}
+		template = bytes.Replace(template, line, []byte("      cpu: "+cpu+"\n      memoryBytes: "+mem), 1)
+	}
+	return template, nil
 }

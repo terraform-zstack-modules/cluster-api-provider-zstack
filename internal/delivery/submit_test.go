@@ -243,16 +243,116 @@ func checkBound(t *testing.T, api client.Client, r Request, a Approvals, s Submi
 	binding := cluster.Binding{Policy: infra.EndpointManaged, ReservationID: a.Endpoint.ID, Endpoint: clusterv1.APIEndpoint{
 		Host: r.Endpoint.Host, Port: r.Endpoint.Port}, Key: network.Key{ClusterUID: string(s.ClusterUID), NetworkID: r.Network.ID,
 		Scope: contracts.Scope{Platform: contracts.Cloud, Namespace: r.Namespace, Project: r.Project, ConnectionID: a.ConnectionID}}}
+	if r.Endpoint.Mode == externalTCP {
+		binding.Policy = infra.EndpointExternal
+		binding.ReservationID = ""
+		binding.ExternalID = a.Endpoint.ExternalID
+		binding.Key.Scope.Platform = contracts.Platform(r.Platform)
+	}
 	raw, err := binding.Encode()
 	if err != nil {
 		t.Fatal(err)
 	}
 	set(obj, infra.ClusterBindingAnnotation, raw)
 	ep := map[string]any{"host": r.Endpoint.Host, "port": int64(r.Endpoint.Port)}
-	if err = u.SetNestedMap(obj.Object, ep, "spec", "controlPlaneEndpoint"); err != nil {
-		t.Fatal(err)
+	if r.Endpoint.Mode != externalTCP {
+		if err = u.SetNestedMap(obj.Object, ep, "spec", "controlPlaneEndpoint"); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err = api.Update(t.Context(), obj); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestExternalDelivery(t *testing.T) {
+	api, _ := management(t)
+	ctx := t.Context()
+	for _, platform := range []contracts.Platform{contracts.Cloud, contracts.ZSvirt} {
+		t.Run(string(platform), func(t *testing.T) {
+			var r Request
+			var a Approvals
+			for file, out := range map[string]any{"request": &r, "approvals": &a} {
+				if issues, err := strict.UnmarshalStrict(fromDisk(t, "testdata/"+file+".json"), out); err != nil || len(issues) > 0 {
+					t.Fatal(issues, err)
+				}
+			}
+			a.Artifact.Synthetic, a.Catalog.Synthetic = false, false
+			a.ValidUntil = time.Now().Add(time.Hour)
+			r.Name = "test-" + string(platform)
+			a.Name = r.Name
+			r.Platform, a.Platform = string(platform), string(platform)
+			a.Artifact.PlatformImport.Platform = platform
+			a.Catalog.Imports[0].Platform = platform
+			r.Endpoint.Mode, a.Endpoint.Mode = externalTCP, externalTCP
+			a.Endpoint.Reserved = r.Endpoint.Host + "/32"
+			a.Endpoint.PassThrough = true
+			a.Endpoint.StaticIPAllowed = false
+			a.Network.Ranges[0].Start = "10.20.0.100"
+			if platform == contracts.Cloud {
+				if err := api.Create(ctx, &core.Namespace{ObjectMeta: metav1.ObjectMeta{Name: r.Namespace}}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				r.ControlPlane.Offering, a.ControlPlane.Offering = "", ""
+				r.ControlPlane.CPU, a.ControlPlane.CPU = 4, 4
+				r.ControlPlane.MemoryBytes, a.ControlPlane.MemoryBytes = 6<<30, 6<<30
+			}
+			for _, deny := range []func(*Request, *Approvals){
+				func(_ *Request, v *Approvals) { v.Endpoint.Mode = "" },
+				func(_ *Request, v *Approvals) { v.Endpoint.StaticIPAllowed = true },
+				func(_ *Request, v *Approvals) { v.Endpoint.PassThrough = false },
+				func(_ *Request, v *Approvals) { v.Endpoint.Reserved = "10.20.0.0/24" },
+				func(q *Request, _ *Approvals) { q.ControlPlane.CPU++ },
+				func(q *Request, _ *Approvals) { q.Endpoint.Mode = "firstControlPlane" },
+				func(_ *Request, v *Approvals) { v.ConnectionID = "other" },
+			} {
+				q, v := r, a
+				deny(&q, &v)
+				if _, err := Preflight(ctx, q, v); err == nil {
+					t.Fatal("accepted drift")
+				}
+			}
+			path := filepath.Join(t.TempDir(), "receipt")
+			template := fromDisk(t, "../../templates/cluster-template.yaml")
+			made, err := Submit(ctx, api, r, a, template, path)
+			if err != nil || made.Created != 7 {
+				t.Fatalf("external: %+v %v", made, err)
+			}
+			again, err := Submit(ctx, api, r, a, template, path)
+			if err != nil || again.Created != 0 || again.ClusterUID != made.ClusterUID {
+				t.Fatalf("replay: %+v %v", again, err)
+			}
+			a.Endpoint.ApprovedClusterUID = string(made.ClusterUID)
+			a.Endpoint.Available = false
+			a.Endpoint.ExternalID = strings.Repeat("b", 64)
+			checkBound(t, api, r, a, made)
+			if replay, err := Submit(ctx, api, r, a, template, path); err != nil || replay.Created != 0 || replay.ClusterUID != made.ClusterUID {
+				t.Fatalf("bound replay: %v", err)
+			}
+			for _, id := range []string{"", strings.Repeat("d", 64)} {
+				drift := a
+				drift.Endpoint.ExternalID = id
+				if _, err := Submit(ctx, api, r, drift, template, path); err == nil {
+					t.Fatal("accepted changed frontend")
+				}
+			}
+			o := retrieve(t, api, r, clusterKind, r.Name)
+			host, _, _ := u.NestedString(o.Object, "spec", "controlPlaneEndpoint", "host")
+			if host != r.Endpoint.Host {
+				t.Fatal("lost endpoint")
+			}
+			if platform == contracts.ZSvirt {
+				obj := &u.Unstructured{}
+				obj.SetGroupVersionKind(schema.GroupVersionKind{Group: "infrastructure." + capiGroup, Version: "v1alpha1", Kind: templateKind})
+				if err := api.Get(ctx, client.ObjectKey{Namespace: r.Namespace, Name: r.Name + "-cp-" + r.NodeRelease}, obj); err != nil {
+					t.Fatal(err)
+				}
+				spec, _, _ := u.NestedMap(obj.Object, "spec", "template", "spec")
+				if spec["cpu"] != int64(4) || spec["memoryBytes"] != int64(6<<30) || spec["offeringID"] != nil {
+					t.Fatal("invalid inline sizing")
+				}
+			}
+		})
 	}
 }
