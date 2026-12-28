@@ -18,11 +18,9 @@ package delivery
 
 import (
 	"context"
-	"errors"
 	"maps"
 	"slices"
 
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	kcp "sigs.k8s.io/cluster-api/api/controlplane/kubeadm/v1beta2"
@@ -182,25 +180,9 @@ func (s *Status) capacity(o *snapshot) {
 
 // Never quote a condition message, unknown reason, Secret, SDK error or task body.
 func (s *Status) condition(object string, generation int64, conditions []metav1.Condition) {
-	ready := meta.FindStatusCondition(conditions, capi.ReadyCondition)
-	switch {
-	case ready == nil || ready.ObservedGeneration != generation:
-		s.block(object, "Observation", "ConditionStale", checkReplicas)
-	case ready.Status == metav1.ConditionTrue:
-		return
-	case ready.Reason == "WaitingForBootstrap":
-		s.block(object, "Bootstrap", "WaitingForBootstrap", "核对 CABPK 引导引用、控制平面与加入状态，禁止导出引导正文")
-	case ready.Reason == "ImageUnavailable" || ready.Reason == "ImageNotFound":
-		s.block(object, "Image", "ImageUnavailable", "核对版本、镜像 ID、导入摘要与项目可见性")
-	case ready.Reason == "AccessDenied" || ready.Reason == "PermissionDenied" || ready.Reason == "CredentialExpired":
-		s.block(object, accessStage, "PermissionDenied", checkAccess)
-	case ready.Reason == "BindingConflict" || ready.Reason == "UnknownOwner":
-		s.block(object, identityStage, "IdentityConflict", checkIdentity)
-	case ready.Reason == "NetworkPreflightFailed" || ready.Reason == "NetworkUnsupported":
-		s.block(object, "Network", "NetworkPreflightFailed", "核对项目网络、独占预留及路由")
-	default:
-		s.block(object, "Provisioning", "ProvisioningPending", checkReplicas)
-	}
+	current := cluster.DiagnoseConditions(object, generation, conditions)
+	s.Blockers = append(s.Blockers, current.Blockers...)
+	s.Diagnostics = append(s.Diagnostics, current.Additional...)
 }
 
 func (r observer) observe(ctx context.Context, g ViewGrant) (Status, error) {
@@ -277,17 +259,17 @@ func (r observer) machine(ctx context.Context, b *snapshot, l link, s *Status) (
 	req := identity.Request{Namespace: scope.Namespace, Platform: scope.Platform, Project: scope.Project, NetworkID: v.Spec.NetworkID,
 		ConnectionSecret: client.ObjectKey{Namespace: v.Namespace, Name: b.infra.Spec.ConnectionSecret}, Bound: &scope}
 	var verified bool
+	var lookup c.Reason
 	err = r.sessions.WithSession(scoped, req, func(ctx context.Context, api c.Compute) {
 		items, reason := api.LookupVM(ctx, e.Operation.Binding)
+		lookup = reason
 		if reason == c.NoFailure && len(items) == 1 && items[0].Binding == e.Operation.Binding && items[0].Protected {
 			e.Instance = items[0]
 			verified = true
 		}
 	})
-	if errors.Is(err, identity.ErrCredentialExpired) || errors.Is(err, identity.ErrPermissionDenied) || errors.Is(err, identity.ErrAccessDenied) {
-		s.block(v.Name, accessStage, "PermissionDenied", checkAccess)
-	} else if err != nil || !verified {
-		s.block(v.Name, identityStage, "VMReadFailed", checkIdentity)
+	if err != nil || !verified {
+		s.Blockers = append(s.Blockers, cluster.DiagnoseLookupFailure(v.Name, lookup, err))
 	}
 	return e, err == nil && verified
 }

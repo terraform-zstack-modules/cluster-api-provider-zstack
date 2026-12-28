@@ -19,6 +19,7 @@ package delivery
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -34,6 +35,7 @@ import (
 	capi "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	strict "sigs.k8s.io/json"
 
 	infra "github.com/terraform-zstack-modules/cluster-api-provider-zstack/api/v1alpha1"
 	c "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/contracts"
@@ -208,4 +210,52 @@ func TestLiveStatus(t *testing.T) {
 	if _, err = r.observe(t.Context(), g); err != denied || sim.calls != 6 {
 		t.Fatal("crossed UID")
 	}
+}
+
+func TestLiveDiagnosticsRecovery(t *testing.T) {
+	r, g, _ := graph(t)
+	key := client.ObjectKey{Namespace: g.Namespace, Name: "vm-m1"}
+	obj := new(infra.ZStackMachine)
+	if err := r.api.Get(t.Context(), key, obj); err != nil {
+		t.Fatal(err)
+	}
+	const marker = "SENSITIVE-DIAGNOSTIC-SAMPLE"
+	check := func(want bool) {
+		t.Helper()
+		if err := r.api.(client.Client).Update(t.Context(), obj); err != nil {
+			t.Fatal(err)
+		}
+		s, err := r.observe(t.Context(), g)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now()
+		s.evaluate([]cluster.ProbeEvidence{evidence(s.Report, now.Add(-3*time.Second), 'd')}, now, time.Minute)
+		if !s.BusinessReady || len(s.Blockers) > 0 {
+			t.Fatal("optional evidence changed readiness")
+		}
+		if want && (len(s.Diagnostics) != 1 || s.Diagnostics[0].Object != key.Name || s.Diagnostics[0].Reason != "CleanupUnavailable") {
+			t.Fatal("missing unknown cleanup notice")
+		}
+		data, err := json.Marshal(s)
+		if err != nil || bytes.Contains(data, []byte(marker)) || bytes.Contains(data, []byte(`"Diagnostics"`)) != want {
+			t.Fatal("unsafe or stale status")
+		}
+		// report-only and scale consumers strictly decode WorkloadReport.
+		raw, err := json.Marshal(s.Report)
+		var report cluster.WorkloadReport
+		if err != nil || bytes.Contains(raw, []byte("Diagnostics")) {
+			t.Fatal("changed report-only format")
+		}
+		if issues, err := strict.UnmarshalStrict(raw, &report); err != nil || len(issues) != 0 || !report.CanProbe() {
+			t.Fatal("incompatible probe report")
+		}
+	}
+	cond := metav1.Condition{Type: "BootstrapCleanupComplete", Status: metav1.ConditionUnknown,
+		ObservedGeneration: obj.Generation, Reason: "CleanupUnavailable", Message: marker}
+	obj.Status.Conditions = append(obj.Status.Conditions, cond)
+	check(true)
+	obj.Status.Conditions[1].Status = metav1.ConditionTrue
+	obj.Status.Conditions[1].Reason = "BootstrapRemovalConfirmed"
+	check(false)
 }
