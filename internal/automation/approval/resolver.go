@@ -303,3 +303,12 @@ func (r *Resolver) ForSubmission(ctx context.Context, prior *Plan, ep d.Endpoint
 	}
 	return p, nil
 }
+
+// CheckCurrent fences a previously prepared plan before another allocator
+// writes. It never acquires capacity or refreshes a stale plan in place.
+func (r *Resolver) CheckCurrent(ctx context.Context, p *Plan) error {
+	if p == nil || !p.Approvals.ConnectionVerified {
+		return ErrChanged
+	}
+	return r.current(ctx, p)
+}
