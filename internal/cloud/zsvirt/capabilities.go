@@ -373,6 +373,7 @@ func query[T any](ctx context.Context, s *session, path, filter string) ([]T, c.
 // Decode only the required inventory fields, independent of platform date layouts.
 type networkRow struct {
 	UUID, State     string
+	System          *bool
 	NetworkServices []struct{ L3NetworkUuid, NetworkServiceProviderUuid, NetworkServiceType string }
 }
 
@@ -404,7 +405,7 @@ func (s *session) Capabilities(ctx context.Context, scope c.Scope, network strin
 	}
 	caps := c.Capabilities{Scope: scope, NetworkID: network, Permissions: grantsByAction, TaskQuery: c.Allowed,
 		Network: c.Denied, BootstrapDelivery: c.Denied, MaxBootstrapBytes: profile.MaxBootstrapBytes}
-	if nets[0].State == stateEnabled {
+	if nets[0].State == stateEnabled && nets[0].System != nil && !*nets[0].System {
 		for _, service := range nets[0].NetworkServices {
 			if service.L3NetworkUuid != network || service.NetworkServiceProviderUuid == "" {
 				continue
