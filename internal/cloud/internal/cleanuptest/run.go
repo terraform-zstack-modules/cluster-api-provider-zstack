@@ -54,12 +54,13 @@ func (a *actor) Isolate(context.Context, vm.Delivery) error {
 }
 
 type scenario struct {
-	g        cleanup.Grant
-	a        actor
-	marker   string
-	fault    string
-	writes   atomic.Int32
-	firstJob atomic.Pointer[string]
+	g           cleanup.Grant
+	a           actor
+	marker      string
+	fault       string
+	writes      atomic.Int32
+	firstJob    atomic.Pointer[string]
+	acceptedJob atomic.Pointer[string]
 }
 
 func (s *scenario) serve(t *testing.T, w http.ResponseWriter, r *http.Request) {
@@ -67,6 +68,14 @@ func (s *scenario) serve(t *testing.T, w http.ResponseWriter, r *http.Request) {
 	id := d.Create.Binding.VMUUID
 	tag := s.g.TagUUID
 	q := r.URL.Query().Get("q")
+	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/zstack/v1/api-jobs/") {
+		job := s.acceptedJob.Swap(nil)
+		if job == nil || r.URL.RequestURI() != "/zstack/v1/api-jobs/"+*job {
+			t.Error("unexpected deletion job")
+		}
+		_, _ = w.Write([]byte("{}"))
+		return
+	}
 	switch r.Method + " " + strings.TrimPrefix(r.URL.Path, "/zstack/v1/") {
 	case "GET vm-instances":
 		if q != "uuid="+id {
@@ -109,6 +118,8 @@ func (s *scenario) serve(t *testing.T, w http.ResponseWriter, r *http.Request) {
 		}
 		if s.fault == lostCase || s.fault == retryCase && n == 1 {
 			job = "private-sentinel"
+		} else {
+			s.acceptedJob.Store(&job)
 		}
 		w.WriteHeader(http.StatusAccepted)
 		_, _ = fmt.Fprintf(w, `{"location":"https://unused.invalid/zstack/v1/api-jobs/%s"}`, job)
@@ -256,6 +267,9 @@ func (s *scenario) lifecycle(t *testing.T, ch vm.CleanupChannel) {
 	step := func(want string, writes int32) {
 		t.Helper()
 		got := service.Reconcile(t.Context(), rec, s.g.NodeUID, false)
+		if s.acceptedJob.Load() != nil {
+			t.Fatal("loan released before reading original deletion job")
+		}
 		if got != want || s.writes.Load() != writes {
 			t.Fatalf("want %s/%d, got %s/%d", want, writes, got, s.writes.Load())
 		}

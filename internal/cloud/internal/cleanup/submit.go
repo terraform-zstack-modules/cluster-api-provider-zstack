@@ -25,6 +25,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"time"
 )
 
 // Submit only acknowledges dispatch. The platform-supplied URL is never
@@ -35,6 +36,8 @@ func Submit(ctx context.Context, client *http.Client, endpoint, session, tag, cr
 	}
 	digest := sha256.Sum256([]byte("capz:remove-userdata:" + create + ":" + tag))
 	job := hex.EncodeToString(digest[:16])
+	fixed := *client
+	fixed.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete,
 		endpoint+"/zstack/v1/tags/"+tag+"?deleteMode=Permissive", nil)
 	if err != nil {
@@ -44,7 +47,7 @@ func Submit(ctx context.Context, client *http.Client, endpoint, session, tag, cr
 	req.Header.Set("Authorization", "OAuth "+session)
 	req.Header.Set("X-Session-Id", session)
 	req.Header.Set("X-Job-UUID", job)
-	resp, err := client.Do(req)
+	resp, err := fixed.Do(req)
 	if err != nil {
 		return errUncertain
 	}
@@ -70,5 +73,53 @@ func Submit(ctx context.Context, client *http.Client, endpoint, session, tag, cr
 		u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return errUncertain
 	}
-	return nil
+	return awaitDelete(ctx, &fixed, endpoint, session, job)
+}
+
+// An accepted operation may validate its session only after dispatch. Keep
+// this loan alive for a bounded, read-only check of the locally derived job.
+// A terminal response never substitutes for the next independent tag read.
+func awaitDelete(ctx context.Context, client *http.Client, endpoint, session, job string) error {
+	bounded, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
+	tick := time.NewTicker(250 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-bounded.Done():
+			return errUncertain
+		case <-tick.C:
+		}
+		req, err := http.NewRequestWithContext(bounded, http.MethodGet, endpoint+"/zstack/v1/api-jobs/"+job, nil)
+		if err != nil {
+			return errUncertain
+		}
+		req.Header.Set("Authorization", "OAuth "+session)
+		req.Header.Set("X-Session-Id", session)
+		resp, err := client.Do(req)
+		if err != nil {
+			return errUncertain
+		}
+		data, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
+		_ = resp.Body.Close()
+		if err != nil || len(data) > 4096 {
+			return errUncertain
+		}
+		if resp.StatusCode == http.StatusAccepted {
+			continue
+		}
+		if resp.StatusCode == http.StatusNoContent {
+			return nil
+		}
+		var result struct {
+			Error    json.RawMessage
+			Success  *bool
+			Location string
+		}
+		if resp.StatusCode != http.StatusOK || !bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) || json.Unmarshal(data, &result) != nil ||
+			len(result.Error) != 0 || result.Location != "" || result.Success != nil && !*result.Success {
+			return errUncertain
+		}
+		return nil
+	}
 }
