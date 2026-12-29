@@ -43,6 +43,7 @@ rules:
   - infrastructure.cluster.x-k8s.io
   resources:
   - zstackclusteridentities/status
+  - zstackclusterrequests/status
   - zstackclusters/status
   - zstackmachines/status
   - zstackresourcepolicies/status
@@ -51,6 +52,7 @@ rules:
 - apiGroups:
   - infrastructure.cluster.x-k8s.io
   resources:
+  - zstackclusterrequests
   - zstackclusters
   - zstackmachines
   verbs:
@@ -61,6 +63,7 @@ rules:
 - apiGroups:
   - infrastructure.cluster.x-k8s.io
   resources:
+  - zstackclusterrequests/finalizers
   - zstackclusters/finalizers
   - zstackmachines/finalizers
   verbs:

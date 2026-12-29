@@ -240,6 +240,12 @@ func main() {
 		setupLog.Error(err, "Failed to register admission")
 		os.Exit(1)
 	}
+	if err := infradmission.RegisterRequests(
+		mgr.GetWebhookServer(), os.Getenv("POD_NAMESPACE"), os.Getenv("POD_SERVICE_ACCOUNT"), mgr.GetAPIReader(),
+	); err != nil {
+		setupLog.Error(err, "Failed to register cluster request admission")
+		os.Exit(1)
+	}
 	// +kubebuilder:scaffold:builder
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {

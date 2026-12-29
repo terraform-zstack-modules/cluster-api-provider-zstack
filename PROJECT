@@ -49,4 +49,12 @@ resources:
   kind: ZStackResourcePolicy
   path: github.com/terraform-zstack-modules/cluster-api-provider-zstack/api/v1alpha1
   version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  domain: cluster.x-k8s.io
+  group: infrastructure
+  kind: ZStackClusterRequest
+  path: github.com/terraform-zstack-modules/cluster-api-provider-zstack/api/v1alpha1
+  version: v1alpha1
 version: "3"
