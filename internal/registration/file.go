@@ -160,6 +160,8 @@ type logIsolation struct {
 }
 
 type evidence struct {
+	LogScope            string       `json:"logScope,omitempty"`
+	RequestUID          string       `json:"requestUID,omitempty"`
 	PlatformImageDigest string       `json:"platformImageDigest,omitempty"`
 	ConfigurationDigest string       `json:"configurationDigest,omitempty"`
 	LogIsolationDigest  string       `json:"logIsolationDigest,omitempty"`
@@ -284,6 +286,11 @@ func (g grant) validOrigin() bool {
 }
 
 func (g grant) valid(version int) bool {
+	if g.Evidence.LogScope != "" || g.Evidence.RequestUID != "" {
+		if version != 2 || g.Evidence.Access != gatewayAccess || g.Evidence.LogScope != CAPZLogs || strings.TrimSpace(g.Evidence.RequestUID) == "" {
+			return false
+		}
+	}
 	for _, s := range []string{g.Tenant, g.ConnectionID, g.Project, g.ClusterUID, g.InfrastructureUID} {
 		if s == "" || strings.TrimSpace(s) != s {
 			return false
