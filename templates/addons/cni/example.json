@@ -1,0 +1,12 @@
+{
+  "server": "https://10.20.0.10:6443",
+  "systemUID": "replace-with-workload-kube-system-uid",
+  "managementCIDR": "10.10.0.0/24",
+  "nodeCIDR": "10.20.0.0/24",
+  "podCIDR": "10.32.0.0/16",
+  "serviceCIDR": "10.96.0.0/16",
+  "routes": [],
+  "measuredPathMTU": 1500,
+  "mtu": 1450,
+  "udp4789Verified": true
+}

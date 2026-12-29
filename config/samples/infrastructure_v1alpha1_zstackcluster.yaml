@@ -1,0 +1,13 @@
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: ZStackCluster
+metadata:
+  labels:
+    app.kubernetes.io/name: cluster-api-provider-zstack
+    app.kubernetes.io/managed-by: kustomize
+  name: zstackcluster-sample
+spec:
+  platform: cloud
+  connectionSecret: cloud-a
+  project: project-a
+  networkID: network-a
+  endpointPolicy: managed

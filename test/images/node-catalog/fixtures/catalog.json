@@ -1,0 +1,30 @@
+{
+  "synthetic": true,
+  "approval": {
+    "version": "node-demo-1",
+    "kubernetes": "v1.37.4",
+    "architecture": "x86_64",
+    "sourceRevision": "demo-packer-1",
+    "lockDigest": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+    "fileDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "roleReportDigest": "sha256:6666666666666666666666666666666666666666666666666666666666666666"
+  },
+  "imports": [
+    {
+      "platform": "cloud", "namespace": "team-a", "connectionID": "conn-cloud-01",
+      "connectionSecret": "cloud-a", "project": "project-a", "architecture": "x86_64",
+      "version": "node-demo-1", "displayName": "node-demo", "imageID": "image-demo-1",
+      "sourceDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "roleReportDigest": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+      "visible": true, "state": "Ready"
+    },
+    {
+      "platform": "zsvirt", "namespace": "team-b", "connectionID": "conn-zsvirt-01",
+      "connectionSecret": "zsvirt-b", "project": "project-b", "architecture": "x86_64",
+      "version": "node-demo-1", "displayName": "node-demo", "imageID": "image-demo-2",
+      "sourceDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "roleReportDigest": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+      "visible": true, "state": "Ready"
+    }
+  ]
+}

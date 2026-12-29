@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "grants": [{
+    "tenant": "demo",
+    "namespace": "team-a",
+    "clusterName": "sample",
+    "clusterUID": "sample-cluster-uid",
+    "infrastructureUID": "sample-infrastructure-uid",
+    "connectionID": "demo-cloud",
+    "project": "project-a",
+    "accountUUID": "11111111111111111111111111111111",
+    "endpoint": "https://cloud.example.invalid",
+    "connectionSecret": "login",
+    "caSecret": "trust",
+    "networkID": "22222222222222222222222222222222",
+    "imageID": "33333333333333333333333333333333",
+    "controlPlane": {"offeringID": "44444444444444444444444444444444", "rootDiskGiB": 48},
+    "worker": {"offeringID": "55555555555555555555555555555555", "rootDiskGiB": 32},
+    "reservation": {
+      "id": "sample-reservation",
+      "host": "192.0.2.24",
+      "managementCIDR": "198.51.100.0/24",
+      "nodeCIDR": "192.0.2.0/24",
+      "podCIDR": "10.244.0.0/16",
+      "serviceCIDR": "10.96.0.0/12",
+      "exclusive": true,
+      "staticIPAllowed": true,
+      "routeVerified": true,
+      "sanVerified": true
+    },
+    "evidence": {
+      "serverVersion": "5.5.31",
+      "sdkVersion": "v0.0.10",
+      "kubernetesVersion": "v1.37.4",
+      "architecture": "x86_64",
+      "nodeRelease": "demo",
+      "imageDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "roleReportDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "importVerified": true,
+      "profileVerified": true,
+      "protectedBindings": true,
+      "metadataIsolated": true,
+      "deliveryVerified": true,
+      "maxBootstrapBytes": 4096
+    },
+    "validUntil": "2000-01-01T00:00:00Z"
+  }]
+}

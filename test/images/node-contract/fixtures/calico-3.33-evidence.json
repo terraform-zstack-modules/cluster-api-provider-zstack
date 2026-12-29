@@ -1,0 +1,12 @@
+{
+  "product": "Calico Open Source",
+  "version": "3.33",
+  "reviewedOn": "2026-12-26",
+  "source": "https://docs.tigera.io/calico/latest/getting-started/kubernetes/requirements",
+  "sourceTitle": "System requirements",
+  "testedKubernetesMinors": ["1.35", "1.36", "1.37"],
+  "minimumUbuntu": "20.04",
+  "minimumLinuxKernel": "5.10",
+  "requiresKernelDependencies": true,
+  "scope": "upstream-requirements-only"
+}
