@@ -1,0 +1,27 @@
+{
+  "anonymousPolicy": {
+    "http": 400
+  },
+  "anonymousVersion": {
+    "http": 200,
+    "version": "5.2.1"
+  },
+  "counts": {
+    "basicL3": 0,
+    "dhcp": 0,
+    "enabledNormal": 0,
+    "hosts": 0,
+    "l2": 0,
+    "managementNodes": 1,
+    "nics": 0,
+    "normal": 0,
+    "ranges": 0,
+    "readyRootImages": 0,
+    "usedIPs": 0,
+    "userdata": 0,
+    "vips": 0,
+    "vms": 0,
+    "volumes": 0
+  },
+  "installed": "5.2.1.91"
+}
