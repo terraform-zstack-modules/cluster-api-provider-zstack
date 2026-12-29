@@ -177,3 +177,40 @@ func TestReject(t *testing.T) {
 		})
 	}
 }
+
+func TestRedactedEC2Receipt(t *testing.T) {
+	const header = `{"v1":{"cloud_name":"zstack","instance_id":"` + vmID + `","platform":"ec2","subplatform":"metadata (http://169.254.169.254)"},`
+	const masked = `"ds":"redacted for non-root user","sensitive_keys":["ds"],`
+	const receipt = `"capz_ec2_v1":"2021-03-23 ` + vmID + " " + firstBoot + `"`
+	const record = vmID + " " + firstBoot + " capz_ec2_v1\n"
+	for name, profile := range map[string]string{
+		"ok":                masked + receipt,
+		"missing":           masked + `"extra":null`,
+		"missing marker":    `"ds":"redacted for non-root user",` + receipt,
+		"missing ds":        `"sensitive_keys":["ds"],` + receipt,
+		"duplicate marker":  strings.Replace(masked, `["ds"]`, `["ds","ds"]`, 1) + receipt,
+		"duplicate receipt": masked + receipt + "," + receipt,
+		"wrong ds":          strings.Replace(masked, "redacted for non-root user", "other", 1) + receipt,
+		"wrong boot":        masked + strings.Replace(receipt, firstBoot, secondBoot, 1),
+		"wrong version":     masked + strings.Replace(receipt, api, "latest", 1),
+		"wrong id":          masked + strings.Replace(receipt, vmID, strings.Repeat("2", 32), 1),
+		"mixed":             `"ds":{"_metadata_api_version":"2021-03-23","meta-data":{"instance-id":"` + vmID + `"}},` + receipt,
+		"mode change":       masked + receipt,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t)
+			f.files[cloudPath] = header + profile + "}"
+			if name != "mode change" {
+				f.files[original], f.files[current], f.files[consumed] = record, record, record
+			}
+			response, err := f.o.observe(t.Context(), f.data)
+			if name == "ok" {
+				if err != nil || response.OriginalChannel != wire.Absent || response.Outcome != wire.Consumed || f.ids != 2 {
+					t.Fatal("valid receipt did not undergo live readback")
+				}
+			} else if err == nil || f.ids != 0 {
+				t.Fatal("invalid receipt reached live readback")
+			}
+		})
+	}
+}

@@ -19,6 +19,7 @@ package guestobserver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"regexp"
@@ -70,25 +71,48 @@ func (o observer) identity() (source, error) {
 			Platform    string `json:"platform"`
 			Subplatform string `json:"subplatform"`
 		} `json:"v1"`
-		DS struct {
-			API  string `json:"_metadata_api_version"`
-			Meta struct {
-				ID string `json:"instance-id"`
-			} `json:"meta-data"`
-		} `json:"ds"`
+		DS      json.RawMessage `json:"ds"`
+		Keys    []string        `json:"sensitive_keys"`
+		Receipt json.RawMessage `json:"capz_ec2_v1"`
 	}
 	violations, decodeErr := strict.UnmarshalStrict(raw, &instance, strict.DisallowDuplicateFields)
 	if err != nil || decodeErr != nil || len(violations) > 0 {
 		return source{}, errUnavailable
 	}
 	v := instance.V1
-	if v.Cloud != "zstack" || v.Platform != "ec2" || v.Subplatform != "metadata ("+address+")" || instance.DS.API != api ||
-		!uuid.MatchString(v.ID) || strings.Trim(v.ID, "0") == "" || instance.DS.Meta.ID != v.ID {
+	if v.Cloud != "zstack" || v.Platform != "ec2" || v.Subplatform != "metadata ("+address+")" ||
+		!uuid.MatchString(v.ID) || strings.Trim(v.ID, "0") == "" {
 		return source{}, errUnavailable
 	}
+	// A redacted ds is only usable with a receipt from the image's Ec2
+	// plugin. Never rescue malformed or conflicting plaintext with a receipt.
+	marked := 0
+	for _, key := range instance.Keys {
+		if key == "ds" {
+			marked++
+		}
+	}
+	suffix := "\n"
+	if string(instance.DS) == `"redacted for non-root user"` {
+		if marked != 1 || string(instance.Receipt) != `"`+api+" "+v.ID+" "+boot+`"` {
+			return source{}, errUnavailable
+		}
+		suffix = " capz_ec2_v1\n"
+	} else {
+		var ds struct {
+			API  string `json:"_metadata_api_version"`
+			Meta struct {
+				ID string `json:"instance-id"`
+			} `json:"meta-data"`
+		}
+		violations, decodeErr := strict.UnmarshalStrict(instance.DS, &ds, strict.DisallowDuplicateFields)
+		if marked != 0 || instance.Receipt != nil || decodeErr != nil || len(violations) > 0 || ds.API != api || ds.Meta.ID != v.ID {
+			return source{}, errUnavailable
+		}
+	}
 	pin, err := o.read(original)
-	first := strings.TrimSuffix(strings.TrimPrefix(string(pin), v.ID+" "), "\n")
-	if err != nil || !wire.ValidBoot(first) || string(pin) != v.ID+" "+first+"\n" {
+	first := strings.TrimSuffix(strings.TrimPrefix(string(pin), v.ID+" "), suffix)
+	if err != nil || !wire.ValidBoot(first) || string(pin) != v.ID+" "+first+suffix {
 		return source{}, errUnavailable
 	}
 	s := source{id: v.ID, firstBoot: first, boot: boot, outcome: wire.Pending}
@@ -96,7 +120,7 @@ func (o observer) identity() (source, error) {
 	// Require this boot's successful cloud-final hook and the immutable origin.
 	proof, proofErr := o.read(consumed)
 	live, liveErr := o.read(current)
-	if proofErr == nil && liveErr == nil && string(proof) == string(pin) && string(live) == v.ID+" "+boot+"\n" {
+	if proofErr == nil && liveErr == nil && string(proof) == string(pin) && string(live) == v.ID+" "+boot+suffix {
 		s.outcome = wire.Consumed
 	}
 	return s, nil

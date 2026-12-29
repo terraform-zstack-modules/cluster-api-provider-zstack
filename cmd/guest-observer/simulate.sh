@@ -5,7 +5,8 @@ set -eu
 [ "$(id -u)" != 0 ] && [ "$#" = 1 ] || exit 1
 out=$(realpath "$1")
 (cd "$out"; sha256sum -c SHA256SUMS)
-result=$(sudo -n unshare --mount --net --propagation private -- /bin/sh -eus -- "$out" <<'SANDBOX'
+for mode in public redacted; do
+result=$(sudo -n unshare --mount --net --propagation private -- /bin/sh -eus -- "$out" "$mode" <<'SANDBOX'
 [ "$(readlink /proc/self/ns/net)" != "$(readlink /proc/1/ns/net)" ] || exit 1
 [ "$(readlink /proc/self/ns/mnt)" != "$(readlink /proc/1/ns/mnt)" ] || exit 1
 mount -t tmpfs -o mode=755 tmpfs /run
@@ -18,8 +19,8 @@ printf 'capz-observer:x:62401:62401::/nonexistent:/usr/sbin/nologin\n' >>/run/pa
 mount --bind /run/passwd /etc/passwd
 ip link set lo up
 ip address add 169.254.169.254/32 dev lo
-python3 -I - <<'SIM'
-import base64, datetime, http.server, json, os, pathlib, secrets, subprocess, threading
+python3 -I - "$2" <<'SIM'
+import sys, base64, datetime, http.server, json, os, pathlib, secrets, subprocess, threading
 p = pathlib.Path
 vm = secrets.token_hex(16)
 secret = secrets.token_urlsafe(48).encode()
@@ -54,8 +55,21 @@ class Metadata(http.server.BaseHTTPRequestHandler):
 p("/var/lib/cloud/data/instance-id").write_text(vm+"\n")
 profile={"v1":{"cloud_name":"zstack","instance_id":vm,"platform":"ec2","subplatform":"metadata (http://169.254.169.254)"},
          "ds":{"_metadata_api_version":"2021-03-23","meta-data":{"instance-id":vm}}}
-p("/run/cloud-init/instance-data.json").write_text(json.dumps(profile))
 pin=["/bin/sh","/run/pin"]
+local=p("/run/cloud-init/instance-data.json")
+if sys.argv[1]=="redacted":
+    boot=p("/proc/sys/kernel/random/boot_id").read_text().strip()
+    receipt=f"2021-03-23 {vm} {boot}"
+    public=profile["ds"]
+    profile.update(ds="redacted for non-root user",sensitive_keys=["ds"],capz_ec2_v1=receipt)
+    for change in (dict(ds=public),dict(sensitive_keys=[]),dict(ds="unknown"),
+                   dict(capz_ec2_v1=None),dict(capz_ec2_v1=receipt.replace(vm,"0"*32)),
+                   dict(capz_ec2_v1=receipt.replace(boot,"old")),dict(capz_ec2_v1=receipt.replace("2021-03-23","latest"))):
+        local.write_text(json.dumps({**profile,**change}))
+        run(pin+["prepare"],success=False)
+        if p("/var/lib/capz-guest/original").exists():
+            raise RuntimeError("bad origin pinned")
+local.write_text(json.dumps(profile))
 run(pin+["prepare"])
 p("/run/cluster-api/bootstrap-success.complete").write_text("success\n")
 run(pin+["complete"])
@@ -104,3 +118,4 @@ SANDBOX
 )
 [ "$result" = 'isolated guest simulation passed; plaintext, base64 and instance ID leaks: 0' ] || exit 1
 printf '%s\n' "$result"
+done
