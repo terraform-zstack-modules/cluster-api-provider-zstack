@@ -24,9 +24,9 @@ MANAGER = [
     ("bootstrap.cluster.x-k8s.io", "kubeadmconfigs", "get"),
     ("controlplane.cluster.x-k8s.io", "kubeadmcontrolplanes", "get"),
     ("cluster.x-k8s.io", "clusters machines", "get list watch"),
-    (GROUP, "zstackmachines zstackclusters", "get list patch watch"),
-    (GROUP, "zstackmachines/status zstackclusters/status", "patch"),
-    (GROUP, "zstackmachines/finalizers zstackclusters/finalizers", "update"),
+    (GROUP, "zstackmachines zstackclusters zstackclusterrequests", "get list patch watch"),
+    (GROUP, "zstackmachines/status zstackclusters/status zstackclusterrequests/status", "patch"),
+    (GROUP, "zstackmachines/finalizers zstackclusters/finalizers zstackclusterrequests/finalizers", "update"),
 ]
 LEADER = [("coordination.k8s.io", "leases", "get create update"), ("", "events", "create patch")]
 
@@ -42,9 +42,9 @@ def grants(role, expected):
 
 def components(objects, ns, image):
     keys = ("Namespace ServiceAccount ClusterRole Role ClusterRoleBinding RoleBinding Deployment Service "
-            "ValidatingWebhookConfiguration Certificate Issuer")
+            "ValidatingWebhookConfiguration MutatingWebhookConfiguration Certificate Issuer")
     expected = Counter(keys.split())
-    expected["CustomResourceDefinition"] = 5
+    expected["CustomResourceDefinition"] = 6
     require(Counter(o["kind"] for o in objects) == expected, "unexpected components")
     d = {o["kind"]: o for o in objects}
     for o in objects:
@@ -57,12 +57,13 @@ def components(objects, ns, image):
     crds = [o for o in objects if o["kind"] == "CustomResourceDefinition"]
     names = {"zstackmachines", "zstackclusters", "zstackmachinetemplates"}
     site = {"zstackclusteridentities", "zstackresourcepolicies"}
-    require({c["spec"]["names"]["plural"] for c in crds} == names | site, "CRD names")
+    require({c["spec"]["names"]["plural"] for c in crds} == names | site | {"zstackclusterrequests"}, "CRD names")
     for c in crds:
         spec = c["spec"]
         version, = spec["versions"]
-        if spec["names"]["plural"] in site:
-            require(spec["group"] == GROUP and spec["scope"] == "Cluster" and version["name"] == "v1alpha1"
+        if spec["names"]["plural"] not in names:
+            scope = "Cluster" if spec["names"]["plural"] in site else "Namespaced"
+            require(spec["group"] == GROUP and spec["scope"] == scope and version["name"] == "v1alpha1"
                     and version["served"] and version["storage"] and "status" in version["subresources"]
                     and "cluster.x-k8s.io/v1beta2" not in c["metadata"].get("labels", {}), "site CRD contract")
             continue
@@ -90,20 +91,31 @@ def components(objects, ns, image):
     require(port["port"] == 443 and port["targetPort"] == "webhook" and svc["selector"] and
             svc["selector"].items() <= pod["metadata"]["labels"].items() and
             any(p["name"] == "webhook" and p["containerPort"] == 9443 for p in manager["ports"]), "service")
-    cfg = d["ValidatingWebhookConfiguration"]
-    hook, = cfg["webhooks"]
-    rule, = hook["rules"]
-    require(hook["failurePolicy"] == "Fail" and rule["apiGroups"] == [GROUP] and rule["apiVersions"] == ["v1alpha1"]
-            and set(rule["operations"]) == {"CREATE", "UPDATE"}
-            and set(rule["resources"]) == names | {"zstackmachines/status", "zstackclusters/status"}, "webhook rules")
-    service = hook["clientConfig"]["service"]
-    require((service["namespace"], service["name"], service["path"], service.get("port", 443)) ==
-            (ns, name("Service"), "/validate-zstack", 443), "webhook endpoint")
+    def hooks(kind, paths):
+        cfg = d[kind]
+        require(cfg["metadata"]["annotations"]["cert-manager.io/inject-ca-from"] == ns+"/"+name("Certificate"),
+                "webhook certificate")
+        require(len(cfg["webhooks"]) == len(paths), "webhook count")
+        remaining = dict(paths)
+        for hook in cfg["webhooks"]:
+            rule, = hook["rules"]
+            service = hook["clientConfig"]["service"]
+            require((service["namespace"], service["name"], service.get("port", 443)) == (ns, name("Service"), 443)
+                    and service["path"] in remaining, "webhook endpoint")
+            operations, resources = remaining.pop(service["path"])
+            require(hook["failurePolicy"] == "Fail" and rule["apiGroups"] == [GROUP] and
+                    rule["apiVersions"] == ["v1alpha1"] and set(rule["operations"]) == operations and
+                    set(rule["resources"]) == resources, "webhook rules")
+
+    hooks("ValidatingWebhookConfiguration", {
+        "/validate-zstack": ({"CREATE", "UPDATE"}, names | {"zstackmachines/status", "zstackclusters/status"}),
+        "/validate-request": ({"CREATE", "UPDATE", "DELETE"}, {"zstackclusterrequests", "zstackclusterrequests/status"}),
+    })
+    hooks("MutatingWebhookConfiguration", {"/mutate-request": ({"CREATE"}, {"zstackclusterrequests"})})
     cert = d["Certificate"]["spec"]
     dns = f'{name("Service")}.{ns}.svc'
     require(cert["issuerRef"] == {"kind": "Issuer", "name": name("Issuer")} and
             set(cert["dnsNames"]) == {dns, dns+".cluster.local"} and
-            cfg["metadata"]["annotations"]["cert-manager.io/inject-ca-from"] == ns+"/"+name("Certificate") and
             cert["secretName"] == volumes["webhook-cert"]["secretName"] and
             mounts["webhook-cert"]["mountPath"] == "/tmp/k8s-webhook-server/serving-certs", "certificate chain")
 
@@ -187,7 +199,8 @@ def main(root):
         rejected(materials, tmp)
         for kind in ("ClusterRole", "CustomResourceDefinition"):
             copy = deepcopy(docs)
-            item = next(o for o in copy if o["kind"] == kind and o.get("spec", {}).get("scope") != "Cluster")
+            item = next(o for o in copy if o["kind"] == kind and (
+                kind == "ClusterRole" or "cluster.x-k8s.io/v1beta2" in o["metadata"].get("labels", {})))
             if kind == "ClusterRole":
                 item["rules"].append({"apiGroups": [""], "resources": ["secrets"], "verbs": ["list"]})
             else:
