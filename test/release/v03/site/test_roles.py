@@ -28,6 +28,24 @@ class Bindings(unittest.TestCase):
             self.assertEqual("/etc/capz" in paths, sa != GATEWAY)
             self.assertEqual("/state/ledger" in paths, sa == GATEWAY)
 
+    def test_registration_file_is_read_only_for_every_consumer(self):
+        for sa in (GATEWAY, ISSUER, REVOKER):
+            with self.subTest(service_account=sa):
+                d = deployment("protected", sa, "control", "example.invalid/manager:v1")
+                spec = d["spec"]["template"]["spec"]
+                volumes = [v for v in spec["volumes"]
+                           if v.get("secret", {}).get("secretName") == "capz-registration"]
+                if sa == GATEWAY:
+                    self.assertFalse(volumes)
+                    continue
+                volume, = volumes
+                mounts = [m for m in spec["containers"][0]["volumeMounts"] if m["name"] == volume["name"]]
+                self.assertEqual(mounts, [dict(name=volume["name"], mountPath="/etc/capz", readOnly=True)])
+                secret = volume["secret"]
+                self.assertEqual(secret["items"], [dict(key="registration.json", path="registration.json")])
+                # Kubernetes defaults Secret files to 0644 even on a read-only mount.
+                self.assertEqual(secret.get("defaultMode", 0o644), 0o444)
+
     def test_tenants(self):
         subjects = propose()
         roles = tenants(subjects)["items"]
