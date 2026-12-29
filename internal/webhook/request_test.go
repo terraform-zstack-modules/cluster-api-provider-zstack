@@ -36,6 +36,9 @@ import (
 	infra "github.com/terraform-zstack-modules/cluster-api-provider-zstack/api/v1alpha1"
 )
 
+const deleteVerb = "delete"
+const updateVerb = "update"
+
 func checkRequests(t *testing.T, admin, alice, bob, manager client.Client) {
 	ctx, g := t.Context(), NewWithT(t)
 	read := func(path string, obj any) {
@@ -53,7 +56,7 @@ func checkRequests(t *testing.T, admin, alice, bob, manager client.Client) {
 	create(b)
 	submitter := &rbacv1.Role{}
 	read("rbac/request_submitter_role", submitter)
-	g.Expect(submitter.Rules).To(Equal([]rbacv1.PolicyRule{{APIGroups: []string{infra.GroupVersion.Group}, Resources: []string{"zstackclusterrequests"}, Verbs: []string{"get", "create", "update", "patch", "delete"}}}))
+	g.Expect(submitter.Rules).To(Equal([]rbacv1.PolicyRule{{APIGroups: []string{infra.GroupVersion.Group}, Resources: []string{"zstackclusterrequests"}, Verbs: []string{"get", "create", updateVerb, "patch", deleteVerb}}}))
 	bind := func(ns, user string, role *rbacv1.Role) {
 		role.Namespace = ns
 		create(role)
@@ -144,7 +147,7 @@ func checkRequests(t *testing.T, admin, alice, bob, manager client.Client) {
 	g.Expect(apierrors.IsForbidden(alice.Status().Update(ctx, obj.DeepCopy()))).To(BeTrue())
 	// Accidentally granting extra write permissions must not bypass admission.
 	bind(a.Name, "bob", &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: "extra"}, Rules: []rbacv1.PolicyRule{{
-		APIGroups: []string{infra.GroupVersion.Group}, Resources: []string{"zstackclusterrequests", "zstackclusterrequests/status"}, Verbs: []string{"update", "delete"},
+		APIGroups: []string{infra.GroupVersion.Group}, Resources: []string{"zstackclusterrequests", "zstackclusterrequests/status"}, Verbs: []string{updateVerb, deleteVerb},
 	}}})
 	g.Eventually(func() bool {
 		err := bob.Update(ctx, obj.DeepCopy())

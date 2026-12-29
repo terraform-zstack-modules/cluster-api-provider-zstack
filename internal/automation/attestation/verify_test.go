@@ -154,7 +154,7 @@ func TestReject(t *testing.T) {
 		{"untrusted peer", ErrHost, func(f *fixture) { f.w.Principal = "user" }},
 		{"migration", ErrHost, func(f *fixture) { f.w.SessionID = "previous" }},
 		{"node replacement", ErrBinding, func(f *fixture) { f.w.Subject.NodeUID = "another" }},
-		{"machine", ErrBinding, func(f *fixture) { f.w.Subject.Delivery.Create.Binding.MachineUID = "other" }},
+		{"machine", ErrBinding, func(f *fixture) { f.w.Subject.Delivery.Create.Binding.MachineUID = "replacement-machine" }},
 		{"account", ErrBinding, func(f *fixture) { f.grant.Subject.Account = f.s.TagUUID }},
 		{"wrong VM", ErrBinding, func(f *fixture) { f.w.Subject.Delivery.Create.Binding.VMUUID = f.s.Account }},
 		{"previous boot", ErrBinding, func(f *fixture) { f.r.BootID = oldBoot }},

@@ -95,7 +95,7 @@ func TestAdmission(t *testing.T) {
 	role := &rbacv1.Role{ObjectMeta: meta("writers"), Rules: []rbacv1.PolicyRule{{
 		APIGroups: []string{infrav1.GroupVersion.Group},
 		Resources: []string{"zstackclusters", "zstackmachines", "zstackmachinetemplates", "zstackmachines/status"},
-		Verbs:     []string{"get", "create", "update", "patch", "delete"},
+		Verbs:     []string{"get", "create", updateVerb, "patch", deleteVerb},
 	}}}
 	g.Expect(admin.Create(ctx, role)).To(Succeed())
 	binding := &rbacv1.RoleBinding{ObjectMeta: meta(role.Name),
