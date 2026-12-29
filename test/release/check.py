@@ -18,7 +18,9 @@ CLUSTERCTL = "861c8f60bf400fe1a809ea055cbeff8684d842675df43146d540b15cf4c8591b"
 RUNTIME = "da6abd97a24c9607810eab49c5a1ff6b44ed1b00c32362d000c7e6a2618d8bdf"
 DEFAULT = "cluster-api-provider-zstack-system"
 MANAGER = [
-    ("", "secrets", "get"),
+    ("", "secrets namespaces", "get"),
+    (GROUP, "zstackclusteridentities zstackresourcepolicies", "get"),
+    (GROUP, "zstackclusteridentities/status zstackresourcepolicies/status", "patch"),
     ("bootstrap.cluster.x-k8s.io", "kubeadmconfigs", "get"),
     ("controlplane.cluster.x-k8s.io", "kubeadmcontrolplanes", "get"),
     ("cluster.x-k8s.io", "clusters machines", "get list watch"),
@@ -39,10 +41,11 @@ def grants(role, expected):
 
 
 def components(objects, ns, image):
-    keys = ("Namespace CustomResourceDefinition CustomResourceDefinition CustomResourceDefinition "
-            "ServiceAccount ClusterRole Role ClusterRoleBinding RoleBinding Deployment Service "
+    keys = ("Namespace ServiceAccount ClusterRole Role ClusterRoleBinding RoleBinding Deployment Service "
             "ValidatingWebhookConfiguration Certificate Issuer")
-    require(Counter(o["kind"] for o in objects) == Counter(keys.split()), "unexpected components")
+    expected = Counter(keys.split())
+    expected["CustomResourceDefinition"] = 5
+    require(Counter(o["kind"] for o in objects) == expected, "unexpected components")
     d = {o["kind"]: o for o in objects}
     for o in objects:
         if o["kind"] in "ServiceAccount Role RoleBinding Deployment Service Certificate Issuer".split():
@@ -53,10 +56,16 @@ def components(objects, ns, image):
     require(name("Namespace") == ns, "namespace")
     crds = [o for o in objects if o["kind"] == "CustomResourceDefinition"]
     names = {"zstackmachines", "zstackclusters", "zstackmachinetemplates"}
-    require({c["spec"]["names"]["plural"] for c in crds} == names, "CRD names")
+    site = {"zstackclusteridentities", "zstackresourcepolicies"}
+    require({c["spec"]["names"]["plural"] for c in crds} == names | site, "CRD names")
     for c in crds:
         spec = c["spec"]
         version, = spec["versions"]
+        if spec["names"]["plural"] in site:
+            require(spec["group"] == GROUP and spec["scope"] == "Cluster" and version["name"] == "v1alpha1"
+                    and version["served"] and version["storage"] and "status" in version["subresources"]
+                    and "cluster.x-k8s.io/v1beta2" not in c["metadata"].get("labels", {}), "site CRD contract")
+            continue
         require(spec["group"] == GROUP and spec["scope"] == "Namespaced" and
                 c["metadata"]["labels"].get("cluster.x-k8s.io/v1beta2") == version["name"] == "v1alpha1"
                 and version["served"] and version["storage"], "CRD contract")
@@ -178,7 +187,7 @@ def main(root):
         rejected(materials, tmp)
         for kind in ("ClusterRole", "CustomResourceDefinition"):
             copy = deepcopy(docs)
-            item = next(o for o in copy if o["kind"] == kind)
+            item = next(o for o in copy if o["kind"] == kind and o.get("spec", {}).get("scope") != "Cluster")
             if kind == "ClusterRole":
                 item["rules"].append({"apiGroups": [""], "resources": ["secrets"], "verbs": ["list"]})
             else:

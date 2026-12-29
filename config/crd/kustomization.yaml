@@ -5,6 +5,8 @@ resources:
 - bases/infrastructure.cluster.x-k8s.io_zstackclusters.yaml
 - bases/infrastructure.cluster.x-k8s.io_zstackmachines.yaml
 - bases/infrastructure.cluster.x-k8s.io_zstackmachinetemplates.yaml
+- bases/infrastructure.cluster.x-k8s.io_zstackclusteridentities.yaml
+- bases/infrastructure.cluster.x-k8s.io_zstackresourcepolicies.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

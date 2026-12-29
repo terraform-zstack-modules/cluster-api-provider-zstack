@@ -46,7 +46,11 @@ def components(work, image):
         *(f"output:{kind}:artifacts:config={work/('gen-'+kind)}" for kind in outputs))
     for kind, dest in outputs.items():
         outputs_for_kind = list((work / ("gen-" + kind)).glob("*.yaml"))
-        require(len(outputs_for_kind) == (3 if kind == "crd" else 1), f"missing or extra generated {kind}")
+        if kind == "crd":
+            expected = {f.name for f in (config / dest).glob("*.yaml")}
+            require(expected and {f.name for f in outputs_for_kind} == expected, "missing or extra generated crd")
+        else:
+            require(len(outputs_for_kind) == 1, f"missing or extra generated {kind}")
         for generated in outputs_for_kind:
             target = config / dest / generated.name
             require(digest(generated) == digest(target), f"stale generated {dest}/{generated.name}")

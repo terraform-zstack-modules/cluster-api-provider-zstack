@@ -1,0 +1,134 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    api-approved.kubernetes.io: unapproved, experimental-only
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: zstackclusteridentities.infrastructure.cluster.x-k8s.io
+spec:
+  group: infrastructure.cluster.x-k8s.io
+  names:
+    kind: ZStackClusterIdentity
+    listKind: ZStackClusterIdentityList
+    plural: zstackclusteridentities
+    singular: zstackclusteridentity
+  scope: Cluster
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: ZStackClusterIdentity is a site administrator resource.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              ZStackClusterIdentitySpec binds a single backend. Both Secrets live in
+              the protected manager namespace, never in the applicant namespace.
+            properties:
+              ca:
+                description: SiteReference pins the original object even if its name
+                  is reused.
+                properties:
+                  name:
+                    maxLength: 253
+                    pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                    type: string
+                  uid:
+                    maxLength: 128
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                - uid
+                type: object
+              caResourceVersion:
+                description: An in-place trust change requires a new registration.
+                maxLength: 128
+                minLength: 1
+                type: string
+              credential:
+                description: SiteReference pins the original object even if its name
+                  is reused.
+                properties:
+                  name:
+                    maxLength: 253
+                    pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                    type: string
+                  uid:
+                    maxLength: 128
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                - uid
+                type: object
+              endpoint:
+                maxLength: 512
+                pattern: ^https://[^/@?#[:space:]]+$
+                type: string
+              platform:
+                description: Platform selects the connection backend.
+                enum:
+                - cloud
+                - zsvirt
+                type: string
+              serverVersion:
+                maxLength: 64
+                pattern: ^[0-9]+([.][0-9]+){2,3}$
+                type: string
+            required:
+            - ca
+            - caResourceVersion
+            - credential
+            - endpoint
+            - platform
+            - serverVersion
+            type: object
+            x-kubernetes-validations:
+            - message: register a new identity for another connection
+              rule: self == oldSelf
+            - message: use separate credential and CA Secrets
+              rule: self.credential.name != self.ca.name
+          status:
+            description: SiteStatus reports validation only. It is never used as a
+              write grant.
+            properties:
+              observedGeneration:
+                format: int64
+                minimum: 1
+                type: integer
+              reason:
+                enum:
+                - Validated
+                - Denied
+                - Expired
+                - Unavailable
+                type: string
+            required:
+            - observedGeneration
+            - reason
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
