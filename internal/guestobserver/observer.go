@@ -39,8 +39,8 @@ const (
 )
 
 var (
-	invalid = errors.New("ObservationUnavailable")
-	uuid    = regexp.MustCompile("^[0-9a-f]{32}$")
+	errUnavailable = errors.New("ObservationUnavailable")
+	uuid           = regexp.MustCompile("^[0-9a-f]{32}$")
 )
 
 type observer struct {
@@ -60,7 +60,7 @@ func (o observer) identity() (source, error) {
 	b, err := o.read(bootPath)
 	boot := strings.TrimSuffix(string(b), "\n")
 	if err != nil || !wire.ValidBoot(boot) {
-		return source{}, invalid
+		return source{}, errUnavailable
 	}
 	raw, err := o.read(cloudPath)
 	var instance struct {
@@ -79,17 +79,17 @@ func (o observer) identity() (source, error) {
 	}
 	violations, decodeErr := strict.UnmarshalStrict(raw, &instance, strict.DisallowDuplicateFields)
 	if err != nil || decodeErr != nil || len(violations) > 0 {
-		return source{}, invalid
+		return source{}, errUnavailable
 	}
 	v := instance.V1
 	if v.Cloud != "zstack" || v.Platform != "ec2" || v.Subplatform != "metadata ("+address+")" || instance.DS.API != api ||
 		!uuid.MatchString(v.ID) || strings.Trim(v.ID, "0") == "" || instance.DS.Meta.ID != v.ID {
-		return source{}, invalid
+		return source{}, errUnavailable
 	}
 	pin, err := o.read(original)
 	first := strings.TrimSuffix(strings.TrimPrefix(string(pin), v.ID+" "), "\n")
 	if err != nil || !wire.ValidBoot(first) || string(pin) != v.ID+" "+first+"\n" {
-		return source{}, invalid
+		return source{}, errUnavailable
 	}
 	s := source{id: v.ID, firstBoot: first, boot: boot, outcome: wire.Pending}
 	// A historical receipt alone cannot establish consumption on this boot.
@@ -109,11 +109,11 @@ func (o observer) observe(ctx context.Context, data []byte) (wire.Response, erro
 		return wire.Response{}, err
 	}
 	if o.claim(ch.IssuedAt) != nil {
-		return wire.Response{}, invalid
+		return wire.Response{}, errUnavailable
 	}
 	s, err := o.identity()
 	if err != nil {
-		return wire.Response{}, invalid
+		return wire.Response{}, errUnavailable
 	}
 	bounded, cancel := context.WithTimeout(ctx, min(5*time.Second, ch.ValidUntil.Sub(start)))
 	defer cancel()
@@ -121,7 +121,7 @@ func (o observer) observe(ctx context.Context, data []byte) (wire.Response, erro
 	after, err := o.identity()
 	now := o.now()
 	if err != nil || after != s || now.Before(start) || !now.Before(ch.ValidUntil) || ctx.Err() != nil {
-		return wire.Response{}, invalid
+		return wire.Response{}, errUnavailable
 	}
 	if bounded.Err() != nil || state == wire.Absent && s.outcome != wire.Consumed {
 		state = wire.Unknown

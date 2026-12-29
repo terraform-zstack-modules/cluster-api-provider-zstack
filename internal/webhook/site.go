@@ -77,9 +77,7 @@ func (r SiteReader) Resolve(ctx context.Context, namespace, identityName, policy
 		return SiteGrant{}, ErrSiteDenied
 	}
 	p := policy.Spec
-	pool, err := netip.ParsePrefix(p.AddressPool)
-	if !p.Enabled || !now.Before(p.ValidUntil.Time) || p.IdentityRef.Name != identityName ||
-		p.NamespaceSelector.Name != namespace || err != nil || !pool.Addr().Is4() || pool != pool.Masked() {
+	if !policyApplies(p, namespace, identityName, now) {
 		return SiteGrant{}, ErrSiteDenied
 	}
 	var ns corev1.Namespace
@@ -157,4 +155,10 @@ func trustedOrigin(raw string) bool {
 		return addr.Zone() == "" && !addr.IsUnspecified() && !addr.IsMulticast()
 	}
 	return len(validation.IsDNS1123Subdomain(u.Hostname())) == 0
+}
+
+func policyApplies(p infrav1.ZStackResourcePolicySpec, namespace, identityName string, now time.Time) bool {
+	pool, err := netip.ParsePrefix(p.AddressPool)
+	return p.Enabled && now.Before(p.ValidUntil.Time) && p.IdentityRef.Name == identityName &&
+		p.NamespaceSelector.Name == namespace && err == nil && pool.Addr().Is4() && pool == pool.Masked()
 }

@@ -168,24 +168,7 @@ func (g requestGuard) allows(ctx context.Context, req admission.Request) bool {
 			return false
 		}
 		if req.UserInfo.Username == g.writer {
-			if obj.Spec != old.Spec {
-				return false
-			}
-			if req.SubResource == "status" {
-				s := obj.Status
-				return slices.Equal(old.Finalizers, obj.Finalizers) && s.ObservedGeneration == obj.Generation &&
-					(old.Status.ClusterUID == "" || old.Status.ClusterUID == s.ClusterUID) &&
-					(old.Status.InfrastructureUID == "" || old.Status.InfrastructureUID == s.InfrastructureUID) &&
-					(s.Phase != "Ready" || (s.ClusterUID != "" && s.InfrastructureUID != ""))
-			}
-			// Only acquire protection before deletion or release it during deletion.
-			if req.SubResource != "" || obj.Status != old.Status {
-				return false
-			}
-			if old.DeletionTimestamp == nil {
-				return len(old.Finalizers) == 0 && slices.Equal(obj.Finalizers, []string{infra.RequestFinalizer})
-			}
-			return slices.Equal(old.Finalizers, []string{infra.RequestFinalizer}) && len(obj.Finalizers) == 0
+			return allowsManagerUpdate(req.SubResource, old, obj)
 		}
 		permitted := old.Spec
 		permitted.WorkerReplicas = obj.Spec.WorkerReplicas
@@ -196,4 +179,25 @@ func (g requestGuard) allows(ctx context.Context, req admission.Request) bool {
 	}
 	expected, ok := g.approved(ctx, req, obj)
 	return ok && expected == owner
+}
+
+func allowsManagerUpdate(subresource string, old, obj *infra.ZStackClusterRequest) bool {
+	if obj.Spec != old.Spec {
+		return false
+	}
+	if subresource == "status" {
+		s := obj.Status
+		return slices.Equal(old.Finalizers, obj.Finalizers) && s.ObservedGeneration == obj.Generation &&
+			(old.Status.ClusterUID == "" || old.Status.ClusterUID == s.ClusterUID) &&
+			(old.Status.InfrastructureUID == "" || old.Status.InfrastructureUID == s.InfrastructureUID) &&
+			(s.Phase != "Ready" || (s.ClusterUID != "" && s.InfrastructureUID != ""))
+	}
+	// Only acquire protection before deletion or release it during deletion.
+	if subresource != "" || obj.Status != old.Status {
+		return false
+	}
+	if old.DeletionTimestamp == nil {
+		return len(old.Finalizers) == 0 && slices.Equal(obj.Finalizers, []string{infra.RequestFinalizer})
+	}
+	return slices.Equal(old.Finalizers, []string{infra.RequestFinalizer}) && len(obj.Finalizers) == 0
 }
