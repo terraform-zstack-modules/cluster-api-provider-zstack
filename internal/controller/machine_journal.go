@@ -18,7 +18,6 @@ package controller
 
 import (
 	"context"
-	"encoding/json"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
@@ -86,29 +85,11 @@ func parentMatches(before, current client.Object) bool {
 }
 
 func encodeRecord(record vm.CreateRecord) (string, error) {
-	record.Revision = ""
-	data, err := json.Marshal(record)
-	return string(data), err
+	return vm.EncodeCreateRecord(record)
 }
 
 func decodeRecord(obj *infrav1.ZStackMachine) (vm.CreateRecord, error) {
-	var record vm.CreateRecord
-	raw := obj.Annotations[infrav1.CreateJournalAnnotation]
-	if !controllerutil.ContainsFinalizer(obj, infrav1.MachineFinalizer) || obj.Annotations[infrav1.InstanceBindingAnnotation] == "" ||
-		json.Unmarshal([]byte(raw), &record) != nil || record.State < vm.Prepared || record.State > vm.Rejected {
-		return record, vm.ErrCreateRecord
-	}
-	canonical, err := encodeRecord(record)
-	// Older claims do not identify a delivery. They remain readable but
-	// cannot authorize cleanup of any current Secret revision.
-	if record.Delivery != (vm.DeliveryVersion{}) && (record.State != vm.Claimed || !record.Delivery.Valid()) {
-		return record, vm.ErrCreateRecord
-	}
-	if err != nil || canonical != raw {
-		return record, vm.ErrCreateRecord
-	}
-	record.Revision = obj.ResourceVersion
-	return record, nil
+	return vm.ReadCreateRecord(obj)
 }
 
 // A single object patch joins Prepared with the deletion fence. Missing only

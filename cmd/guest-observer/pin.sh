@@ -21,11 +21,11 @@ if [ ! -e "$run" ]; then mkdir -m 755 "$run"; fi
 [ -d "$run" ] && secure "$run" || exit 1
 record() {
     # Exclusive creation. Do not repair a partial or replaced proof in place.
-    (set -C; printf '%s %s\n' "$vm" "$boot" > "$1")
+    (set -C; printf '%s %s%s\n' "$vm" "$boot" "$mode" > "$1")
     chmod 0444 "$1"
 }
 matches() {
-    [ -f "$1" ] && secure "$1" && printf '%s %s\n' "$vm" "$boot" | cmp -s - "$1"
+    [ -f "$1" ] && secure "$1" && printf '%s %s%s\n' "$vm" "$boot" "$mode" | cmp -s - "$1"
 }
 
 if [ "$1" = prepare ]; then
@@ -41,7 +41,7 @@ boot=$(cat /proc/sys/kernel/random/boot_id)
 # invocation. No call to the management API, no access to user-data.
 profile=/run/cloud-init/instance-data.json
 secure /run/cloud-init && [ -f "$profile" ] && secure "$profile" || exit 1
-/usr/bin/python3 -I - <<'CHECK'
+mode=$(/usr/bin/python3 -I - <<'CHECK'
 import json, sys
 def unique(items):
     if len(items) != len(dict(items)):
@@ -55,12 +55,25 @@ with open("/run/cloud-init/instance-data.json", "rb") as f:
 with open("/var/lib/cloud/data/instance-id", encoding="ascii") as f:
     instance_id = f.read().rstrip("\n")
 v, ds = doc["v1"], doc["ds"]
-if not (v["instance_id"] == ds["meta-data"]["instance-id"] == instance_id
+if not (v["instance_id"] == instance_id
         and v["platform"] == "ec2" and v["cloud_name"] == "zstack"
-        and v["subplatform"] == "metadata (http://169.254.169.254)"
-        and ds["_metadata_api_version"] == "2021-03-23"):
+        and v["subplatform"] == "metadata (http://169.254.169.254)"):
+    sys.exit(1)
+keys = doc.get("sensitive_keys", [])
+if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+    sys.exit(1)
+if ds == "redacted for non-root user":
+    with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+        boot = f.read().rstrip("\n")
+    if keys.count("ds") != 1 or doc.get("capz_ec2_v1") != f"2021-03-23 {instance_id} {boot}":
+        sys.exit(1)
+    print(" capz_ec2_v1")
+elif not (isinstance(ds, dict) and "ds" not in keys and "capz_ec2_v1" not in doc
+          and ds["meta-data"]["instance-id"] == instance_id
+          and ds["_metadata_api_version"] == "2021-03-23"):
     sys.exit(1)
 CHECK
+)
 if [ "$1" = prepare ]; then
     if [ ! -e "$state/original" ]; then
         record "$state/original"
