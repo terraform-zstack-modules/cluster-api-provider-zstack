@@ -41,7 +41,8 @@ install -o root -g root -m 0444 "$out/90-capz-source.cfg" "$root/etc/cloud/cloud
 
 - 每次 cloud-final 前撤下当前成功记录。首次固定原 VM UUID、BootID 和 ZStack 数据源。只有本次执行前没有原成功标记，且首次启动 cloud-final 成功并生成精确的 CABPK 成功标记，才写入首次消费记录。后续启动需要当前 BootID 对应的成功记录与原实例绑定。缺失时消费状态为 Pending 或无响应，不能以旧记录补签。系统钩子没有宿主输入，不安装云平台写权限。
 - 观测进程只读身份和成功记录。唯一可写文件为专属 0600 watermark，存储已接受挑战的最大签发时间，跨进程拒绝重放和乱序。逐级校验 root 目录、文件类型、所有者和权限，拒绝符号链接。不同启动和克隆不能复用旧响应。读取前后身份变化即丢弃本次响应。
-- 固定检查 cloud-init 的 zstack、ec2、metadata (http://169.254.169.254) 及 API 2021-03-23。只用直连 GET，先后两次读取同版本 `meta-data/instance-id`，中间读取原 `user-data`。不走代理、重定向或本地正文缓存。只接受明确长度、完整、未编码的 200 application/octet-stream 响应，最多 1 MiB。正文直接丢弃。非空表示 Present。仅当已确认消费、两个实例身份均匹配且原通道明确返回零字节时报告 Absent。超时、拒绝、404、截断、错误页、代理缓存、身份不符均为 Unknown 或无有效响应。管理端仍须复读平台原副本和维护记录。
+- 固定检查 cloud-init 的 zstack、ec2、metadata (http://169.254.169.254) 及 API 2021-03-23。只用直连 GET，先后两次读取同版本 `meta-data/instance-id`，中间读取原 `user-data`。不走代理、重定向或本地正文缓存。正常读取只接受明确长度、完整、未编码的 200 application/octet-stream 响应，最多 1 MiB。正文直接丢弃。非空表示 Present。已确认消费、两个实例身份均匹配且原通道明确返回零字节时报告 Absent。
+- 对已消费且 BootID 已改变的节点，也识别两端实测的 lighttpd/1.4.67 缺失文件页。必须按实例 ID、user-data、实例 ID、user-data、实例 ID 顺序连续取得同一身份和两份 HTTP/1.1 404 text/html 完整 341 字节响应，均与 testdata/missing.html 的固定 SHA256 匹配。该判断只描述原通道当前可见性。超时、拒绝、其他 404、截断、错误页、代理缓存、身份不符均为 Unknown 或无有效响应。管理端仍须复读平台原副本和维护记录。
 - Cloud 构建机只核实了当前数据源、实例身份与非空响应类型。停启后的零字节语义仅在隔离模拟中验证。各目标站点须独立确认原通道可见性、清除语义和未通过权限过滤隐藏内容。未经实测不得启用自动清理签收。
 
 ## 验证记录

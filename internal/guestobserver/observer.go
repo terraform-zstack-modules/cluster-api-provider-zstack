@@ -141,7 +141,7 @@ func (o observer) observe(ctx context.Context, data []byte) (wire.Response, erro
 	}
 	bounded, cancel := context.WithTimeout(ctx, min(5*time.Second, ch.ValidUntil.Sub(start)))
 	defer cancel()
-	state := sample(bounded, o.transport, s.id)
+	state := sample(bounded, o.transport, s)
 	after, err := o.identity()
 	now := o.now()
 	if err != nil || after != s || now.Before(start) || !now.Before(ch.ValidUntil) || ctx.Err() != nil {

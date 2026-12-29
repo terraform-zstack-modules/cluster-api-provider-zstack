@@ -18,6 +18,8 @@ package guestobserver
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"net/http"
 	"time"
@@ -29,6 +31,7 @@ const (
 	address    = "http://169.254.169.254"
 	api        = "2021-03-23"
 	metadata   = address + "/" + api + "/"
+	missing    = "missing-object-candidate"
 	maxPayload = 1 << 20
 )
 
@@ -54,7 +57,7 @@ func fetch(ctx context.Context, transport http.RoundTripper, path string, id str
 		return wire.Unknown
 	}
 	defer func() { _ = r.Body.Close() }()
-	if r.StatusCode != http.StatusOK || len(r.Header.Values("Content-Type")) != 1 || r.Header.Get("Content-Type") != "application/octet-stream" ||
+	if len(r.Header.Values("Content-Type")) != 1 ||
 		r.ContentLength < 0 || r.ContentLength > maxPayload || len(r.TransferEncoding) != 0 {
 		return wire.Unknown
 	}
@@ -62,6 +65,12 @@ func fetch(ctx context.Context, transport http.RoundTripper, path string, id str
 		if len(r.Header.Values(name)) != 0 {
 			return wire.Unknown
 		}
+	}
+	if r.StatusCode == http.StatusNotFound && path == "user-data" {
+		return missingObject(r)
+	}
+	if r.StatusCode != http.StatusOK || r.Header.Get("Content-Type") != "application/octet-stream" {
+		return wire.Unknown
 	}
 	if path == "meta-data/instance-id" {
 		if r.ContentLength != int64(len(id)) {
@@ -85,7 +94,8 @@ func fetch(ctx context.Context, transport http.RoundTripper, path string, id str
 	return wire.Present
 }
 
-func sample(ctx context.Context, transport http.RoundTripper, id string) string {
+func sample(ctx context.Context, transport http.RoundTripper, s source) string {
+	id := s.id
 	const instance = "meta-data/instance-id"
 	if fetch(ctx, transport, instance, id) != wire.Present {
 		return wire.Unknown
@@ -94,5 +104,34 @@ func sample(ctx context.Context, transport http.RoundTripper, id string) string 
 	if state == wire.Unknown || fetch(ctx, transport, instance, id) != wire.Present || ctx.Err() != nil {
 		return wire.Unknown
 	}
-	return state
+	if state != missing {
+		return state
+	}
+	if s.outcome != wire.Consumed || s.firstBoot == s.boot ||
+		fetch(ctx, transport, "user-data", id) != missing ||
+		fetch(ctx, transport, instance, id) != wire.Present || ctx.Err() != nil {
+		return wire.Unknown
+	}
+	return wire.Absent
+}
+
+// Only the pinned static lighttpd missing-file page can be a candidate.
+// A generic 404 cannot establish removal, even after a successful reboot.
+func missingObject(r *http.Response) string {
+	const digest = "664f2b1654c363a6348b688d5d475ed9ec0e7ef3c72f6f315f37fe97a2fe63eb"
+	if r.Proto != "HTTP/1.1" || r.ContentLength != 341 || r.Header.Get("Content-Type") != "text/html" ||
+		len(r.Header.Values("Server")) != 1 || r.Header.Get("Server") != "lighttpd/1.4.67" {
+		return wire.Unknown
+	}
+	for _, h := range []string{"Vary", "Pragma", "Cache-Control", "Accept-Ranges"} {
+		if len(r.Header.Values(h)) != 0 {
+			return wire.Unknown
+		}
+	}
+	hash := sha256.New()
+	n, err := io.Copy(hash, io.LimitReader(r.Body, 342))
+	if err != nil || n != 341 || hex.EncodeToString(hash.Sum(nil)) != digest {
+		return wire.Unknown
+	}
+	return missing
 }

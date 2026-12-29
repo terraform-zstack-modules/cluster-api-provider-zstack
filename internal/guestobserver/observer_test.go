@@ -22,12 +22,15 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/attestation/wire"
 )
+
+const typeHeader = "Content-Type"
 
 const (
 	vmID       = "12345678123456781234567812345678"
@@ -61,7 +64,7 @@ func setup(t *testing.T) *trial {
 			cloudPath: `{"v1":{"cloud_name":"zstack","instance_id":"` + vmID + `","platform":"ec2","subplatform":"metadata (http://169.254.169.254)"},"ds":{"_metadata_api_version":"2021-03-23","meta-data":{"instance-id":"` + vmID + `"}}}`,
 		},
 		now:    time.Date(2026, 12, 1, 1, 2, 3, 0, time.UTC),
-		status: 200, headers: http.Header{"Content-Type": {"application/octet-stream"}},
+		status: 200, headers: http.Header{typeHeader: {"application/octet-stream"}},
 	}
 	ch := wire.Challenge{Version: wire.Version, Nonce: strings.Repeat("a", 64), IssuedAt: f.now, ValidUntil: f.now.Add(time.Minute)}
 	data, err := json.Marshal(ch)
@@ -86,7 +89,7 @@ func setup(t *testing.T) *trial {
 			switch req.URL.String() {
 			case metadata + "meta-data/instance-id":
 				f.ids++
-				status, body, headers = 200, vmID, http.Header{"Content-Type": {"application/octet-stream"}}
+				status, body, headers = 200, vmID, http.Header{typeHeader: {"application/octet-stream"}}
 				if f.flip && f.ids > 1 {
 					body = strings.Repeat("a", 32)
 				}
@@ -110,7 +113,7 @@ func TestReadback(t *testing.T) {
 		{"denied", wire.Unknown, wire.Consumed, func(f *trial) { f.status = 403 }},
 		{"not found", wire.Unknown, wire.Consumed, func(f *trial) { f.status = 404 }},
 		{"redirect", wire.Unknown, wire.Consumed, func(f *trial) { f.status = 302 }},
-		{"error page", wire.Unknown, wire.Consumed, func(f *trial) { f.headers.Set("Content-Type", "text/html") }},
+		{"error page", wire.Unknown, wire.Consumed, func(f *trial) { f.headers.Set(typeHeader, "text/html") }},
 		{"partial", wire.Unknown, wire.Consumed, func(f *trial) { f.headers.Set("Content-Range", "bytes */9") }},
 		{"cache", wire.Unknown, wire.Consumed, func(f *trial) { f.headers.Set("Age", "0") }},
 		{"switched", wire.Unknown, wire.Consumed, func(f *trial) { f.flip = true }},
@@ -210,6 +213,76 @@ func TestRedactedEC2Receipt(t *testing.T) {
 				}
 			} else if err == nil || f.ids != 0 {
 				t.Fatal("invalid receipt reached live readback")
+			}
+		})
+	}
+}
+
+func TestMissingObject(t *testing.T) {
+	page, err := os.ReadFile("testdata/missing.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"matched", "initial-boot", "missing-proof", "other-server", "proxy", "variant", "mixed-results", "last-id", "failed", "length", "encoding", "duplicate", "different-page"} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t)
+			if name != "initial-boot" {
+				f.files[bootPath] = secondBoot
+				f.files[current] = vmID + " " + secondBoot + "\n"
+			}
+			if name == "missing-proof" {
+				delete(f.files, consumed)
+			}
+			f.raw = string(page)
+			f.status = 404
+			f.headers = http.Header{typeHeader: {"text/html"}, "Server": {"lighttpd/1.4.67"}}
+			base := f.o.transport
+			f.o.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+				r, e := base.RoundTrip(req)
+				if e != nil {
+					return nil, e
+				}
+				r.Proto = "HTTP/1.1"
+				if f.ids == 3 && name == "last-id" {
+					r.Body = io.NopCloser(strings.NewReader(strings.Repeat("f", 32)))
+				}
+				if f.ids == 2 && req.URL.String() == metadata+"user-data" {
+					switch name {
+					case "other-server":
+						r.Header.Set("Server", "other")
+					case "proxy":
+						r.Header.Set("Via", "proxy")
+					case "variant":
+						r.Header.Set("Vary", "*")
+					case "mixed-results":
+						r.StatusCode = 200
+						r.Header.Set(typeHeader, "application/octet-stream")
+						r.Body = http.NoBody
+						r.ContentLength = 0
+					case "failed":
+						return nil, errors.New("transport failed")
+					case "length":
+						r.ContentLength--
+					case "encoding":
+						r.Header.Set("Content-Encoding", "gzip")
+					case "duplicate":
+						r.Header.Add("Server", "lighttpd/1.4.67")
+					case "different-page":
+						r.Body = io.NopCloser(strings.NewReader("!" + f.raw[1:]))
+					}
+				}
+				return r, nil
+			})
+			got, err := f.o.observe(t.Context(), f.data)
+			want := wire.Unknown
+			if name == "matched" {
+				want = wire.Absent
+				if f.ids != 3 {
+					t.Error("missing identity reread")
+				}
+			}
+			if err != nil || got.OriginalChannel != want {
+				t.Fatalf("unexpected classification %q", got.OriginalChannel)
 			}
 		})
 	}
