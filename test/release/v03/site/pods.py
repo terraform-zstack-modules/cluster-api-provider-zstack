@@ -28,8 +28,10 @@ def deployment(ns, sa, node, image):
     else:
         if sa == ISSUER:
             env.append(dict(name="CAPZ_GATEWAY_ISSUER_ONLY", value="1"))
-        volumes.append(dict(name="grant", secret=dict(secretName="capz-registration",
-                                                       items=[dict(key="registration.json", path="registration.json")])))
+        # registration.readProtected checks file permissions independently of the mount flags.
+        registration = dict(secretName="capz-registration", defaultMode=0o444,
+                            items=[dict(key="registration.json", path="registration.json")])
+        volumes.append(dict(name="grant", secret=registration))
         mounts.append(dict(name="grant", mountPath="/etc/capz", readOnly=True))
     security = dict(allowPrivilegeEscalation=False, readOnlyRootFilesystem=True, capabilities=dict(drop=["ALL"]))
     spec = dict(serviceAccountName=sa, automountServiceAccountToken=True, volumes=volumes,
