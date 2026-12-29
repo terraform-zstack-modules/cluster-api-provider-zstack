@@ -258,7 +258,8 @@ func (r Reconciler) prepare(ctx context.Context, a *attempt) (Phase, error) {
 			return Blocked, ErrDenied
 		}
 		check := r.Publisher.Check(m.Target)
-		if m.Evidence == nil || check == nil || !m.Evidence.Grant.Cancel || !time.Now().Before(m.Evidence.Guest.ValidUntil) || !check(ctx, *m.Evidence) {
+		if m.Evidence == nil || check == nil || !m.Evidence.Grant.Cancel || !check(ctx, *m.Evidence) ||
+			!HandoffReady(m.Evidence, a.ValidUntil) {
 			if !r.current(ctx, a) || r.Publisher.Publish(ctx, m.Target) != nil {
 				return Collect, ErrUnknown
 			}
@@ -273,11 +274,26 @@ func (r Reconciler) prepare(ctx context.Context, a *attempt) (Phase, error) {
 	if !r.current(ctx, a) {
 		return Delete, ErrDenied
 	}
+	// Reading the remaining machines and rechecking the authority can take
+	// longer than the first proof has left. Never delete on a partial set.
+	for _, m := range a.Machines {
+		if !m.NeverSubmitted && m.Inventory.State != c.InRecycleBin && !HandoffReady(m.Evidence, a.ValidUntil) {
+			return Collect, nil
+		}
+	}
 	obj := &a.cluster
 	if r.API.Delete(ctx, obj, client.Preconditions{UID: &obj.UID, ResourceVersion: &obj.ResourceVersion}) != nil {
 		return Delete, ErrUnknown
 	}
 	return Delete, nil
+}
+
+// HandoffReady leaves time for the CAPI handoff after a live publication
+// check. Consumers must still revalidate the original pair before acting.
+func HandoffReady(f *reg.CleanupFiles, until time.Time) bool {
+	minimum := time.Now().Add(5 * time.Second)
+	return f != nil && f.Grant.Cancel && minimum.Before(until) && minimum.Before(f.Grant.ValidUntil) &&
+		minimum.Before(f.Guest.ValidUntil) && !f.Guest.ValidUntil.After(f.Grant.ValidUntil)
 }
 
 func cleared(m Machine) bool {

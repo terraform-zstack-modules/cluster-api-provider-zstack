@@ -174,3 +174,17 @@ func (v *volume) replace(h *History, next *reg.Projection) error {
 	h.Revision = revision
 	return nil
 }
+
+// OriginalTarget resolves only the protected name. The caller must next
+// verify the live request UID, owner, withdrawal state and exact publication.
+func (r Reconciler) OriginalTarget(ctx context.Context, uid types.UID) (approval.Target, error) {
+	v, err := r.load(ctx)
+	if err != nil {
+		return approval.Target{}, err
+	}
+	h, ok := v.records[uid]
+	if !ok || uid == "" || h.Target.UID != uid {
+		return approval.Target{}, ErrOwner
+	}
+	return h.Target, nil
+}

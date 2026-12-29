@@ -1,0 +1,43 @@
+# JSON Patch for the provider Deployment, after site enrollment.
+- op: test
+  path: /spec/template/spec/containers/0/name
+  value: manager
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: CAPZ_AUTOMATION_DIR
+    value: /etc/capz-automation
+- op: add
+  path: /spec/template/spec/containers/0/volumeMounts/-
+  value:
+    name: automation
+    mountPath: /etc/capz-automation
+    readOnly: true
+- op: add
+  path: /spec/template/spec/volumes/-
+  value:
+    name: automation
+    projected:
+      defaultMode: 292
+      sources:
+      - secret:
+          name: capz-automation-site
+          items:
+          - {key: site.json, path: site.json}
+          - {key: listener.ca, path: listener.ca}
+          - {key: listener.crt, path: listener.crt}
+          - {key: listener.key, path: listener.key}
+          - {key: gateway.ca, path: gateway.ca}
+          - {key: gateway.crt, path: gateway.crt}
+          - {key: gateway.key, path: gateway.key}
+          - {key: management.ca, path: management.ca}
+      - secret:
+          name: capz-automation-actors
+          items:
+          - {key: submit.token, path: submit.token}
+          - {key: scale.token, path: scale.token}
+      - configMap:
+          name: capz-automation-materials
+          items:
+          - {key: template.yaml, path: template.yaml}
+          - {key: runtime.json, path: runtime.json}

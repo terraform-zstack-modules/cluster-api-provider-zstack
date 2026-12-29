@@ -78,6 +78,18 @@ func TestRounds(t *testing.T) {
 		t.Fatal(s, err)
 	}
 	changes(t, m, &r, &calls, run)
+	if s, err := m.round(ctx, true, run); err != ErrPending || s.CleanupConfirmed || calls != 5 {
+		t.Fatal("reprobe bypassed pending cleanup", s, err)
+	}
+	m.Namespace = "after-maintenance"
+	for range 2 {
+		if got, err := m.round(ctx, true, run); err != nil || !got.BusinessReady || !got.CleanupConfirmed {
+			t.Fatal("reprobe", got, err)
+		}
+	}
+	if calls != 7 {
+		t.Fatal("reused pre-maintenance result")
+	}
 }
 func changes(t *testing.T, m Monitor, r *cluster.WorkloadReport, calls *int, run runFunc) {
 	ctx := t.Context()

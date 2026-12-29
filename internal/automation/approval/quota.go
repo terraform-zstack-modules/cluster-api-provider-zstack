@@ -132,6 +132,9 @@ func (r *Resolver) reserve(ctx context.Context, p *Plan) error {
 		if !time.Now().Before(budget.ValidUntil) {
 			return false, ErrExpired
 		}
+		if budget.ValidUntil.Before(p.PublicationUntil) {
+			p.PublicationUntil = budget.ValidUntil
+		}
 		if budget.ValidUntil.Before(p.Approvals.ValidUntil) {
 			p.Approvals.ValidUntil = budget.ValidUntil
 		}

@@ -32,6 +32,7 @@ import (
 	rbac "k8s.io/api/rbac/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
+	capi "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/attestation/wire"
@@ -92,6 +93,7 @@ func TestNativeAPI(t *testing.T) {
 			if _, _, ok := authenticate(ctx, r, foreign, good); ok {
 				t.Fatal("other pod accepted")
 			}
+			verifyExecution(t, Session{Grant: f.grant, Workload: r}, good, wrong)
 			srv := httptest.NewUnstartedServer(channel)
 			srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
 			srv.StartTLS()
@@ -177,5 +179,112 @@ func TestNativeAPI(t *testing.T) {
 				t.Fatal("revoked binding produced proof")
 			}
 		})
+	}
+}
+
+type execAPIFixture struct {
+	token  string
+	replay []byte
+}
+
+func (e *execAPIFixture) Projection(context.Context, ObserverPod) ([]byte, error) {
+	return []byte(e.token), nil
+}
+func (e *execAPIFixture) Observe(_ context.Context, _ ObserverPod, b []byte) ([]byte, error) {
+	if e.replay != nil {
+		return bytes.Clone(e.replay), nil
+	}
+	ch, err := wire.ParseChallenge(b, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	out, err := json.Marshal(wire.Response{Version: wire.Version, Nonce: ch.Nonce, BootID: boot, ObservedAt: time.Now().UTC(), Outcome: wire.Consumed, OriginalChannel: wire.Absent})
+	e.replay = bytes.Clone(out)
+	return out, err
+}
+
+func verifyExecution(t *testing.T, s Session, good, wrong string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	s.Grant.ValidUntil = time.Now().Add(time.Minute)
+	e := &execAPIFixture{token: wrong}
+	channel := Channel{SystemUID: s.Grant.SystemUID, Execute: e}
+	if _, err := channel.exchange(ctx, s); err == nil || e.replay != nil {
+		t.Fatal("foreign audience passed")
+	}
+	e.token = good
+	out, err := channel.exchange(ctx, s)
+	if err != nil || out.Guest != vm.CopyUnreadable {
+		t.Fatal("authenticated execution failed")
+	}
+	if !out.ValidUntil.Equal(s.Grant.ValidUntil) || out.ValidUntil.Sub(out.ObservedAt) > wire.MaxAge {
+		t.Fatal("observation must respect grant expiry independently of RPC timeout")
+	}
+	if _, err = channel.exchange(ctx, s); err == nil {
+		t.Fatal("replayed response accepted")
+	}
+}
+
+func TestObservationTiming(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	now := time.Now()
+	if !waitForObservation(ctx, now.Add(3*time.Millisecond), now.Add(time.Second)) || time.Now().Before(now.Add(3*time.Millisecond)) {
+		t.Fatal("accepted too early")
+	}
+	if waitForObservation(ctx, now.Add(3*time.Second), now.Add(4*time.Second)) || waitForObservation(ctx, now, now) {
+		t.Fatal("exceeded original time limits")
+	}
+	cancel()
+	if waitForObservation(ctx, now, now.Add(time.Second)) {
+		t.Fatal("cancelled")
+	}
+}
+
+func TestRetirementHookReadOnly(t *testing.T) {
+	f := setup(t, c.Cloud, "native", nil)
+	g := f.grant
+	g.Mode = Registered
+	g.Observer = ObserverPod{Name: "receipt", NodeName: "node-" + g.Operation.Binding.VMUUID, UID: "pod", AccountUID: "account", DaemonSetUID: "ds"}
+	ctx := t.Context()
+	api := f.session.Workload.(client.Client)
+	sa := &core.ServiceAccount{ObjectMeta: meta.ObjectMeta{Name: ObserverAccount, UID: g.Observer.AccountUID, Namespace: ObserverNamespace}}
+	pod := &core.Pod{ObjectMeta: meta.ObjectMeta{Name: g.Observer.Name, Namespace: ObserverNamespace, UID: g.Observer.UID, OwnerReferences: []meta.OwnerReference{{APIVersion: "apps/v1", Kind: "DaemonSet", UID: g.Observer.DaemonSetUID, Controller: new(true)}}}, Spec: core.PodSpec{NodeName: g.Observer.NodeName, ServiceAccountName: ObserverAccount, AutomountServiceAccountToken: new(bool)}}
+	must(t, api.Create(ctx, sa))
+	must(t, api.Create(ctx, pod))
+	pod.Status.Phase = core.PodRunning
+	pod.Status.HostIP = nodeLoopback
+	must(t, api.Status().Update(ctx, pod))
+	mgmt := f.site.Bindings.Reader.(client.Client)
+	var m capi.Machine
+	var machines capi.MachineList
+	must(t, mgmt.List(ctx, &machines, client.InNamespace(testTenant)))
+	if len(machines.Items) != 1 {
+		t.Fatal("ambiguous Worker")
+	}
+	key := client.ObjectKeyFromObject(&machines.Items[0])
+	must(t, mgmt.Get(ctx, key, &m))
+	m.Finalizers = []string{capi.MachineFinalizer}
+	m.Annotations = map[string]string{identity.RetirementHook: string(m.UID)}
+	must(t, mgmt.Update(ctx, &m))
+	cl := &Client{site: f.site}
+	session := Session{Grant: g, Workload: api}
+	session.Grant.RetiringWorker = true
+	if cl.verify(ctx, session, f) == nil {
+		t.Fatal("pre-collection before CAPI selection")
+	}
+	must(t, mgmt.Delete(ctx, &m))
+	must(t, cl.verify(ctx, session, f))
+	session.Grant.RetiringWorker = false
+	if cl.verify(ctx, session, f) == nil {
+		t.Fatal("regular observation permitted during termination")
+	}
+	session.Grant.RetiringWorker = true
+	must(t, mgmt.Get(ctx, key, &m))
+	delete(m.Annotations, identity.RetirementHook)
+	must(t, mgmt.Update(ctx, &m))
+	if cl.verify(ctx, session, f) == nil {
+		t.Fatal("collected after hook release")
 	}
 }

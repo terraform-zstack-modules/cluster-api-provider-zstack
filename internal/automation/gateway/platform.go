@@ -32,12 +32,14 @@ import (
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/zsvirt"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/registration"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/identity"
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/network"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/vm"
 )
 
 // Platform is fixed by the site operator. The API client has only named
 // Secret and ConfigMap reads in a protected, non-tenant namespace.
 type Platform struct {
+	EvidenceUID       types.UID `json:"EvidenceUID,omitempty"`
 	CatalogOnly       bool
 	API               client.Reader `json:"-"`
 	Site              Site
@@ -66,19 +68,31 @@ func (p Platform) CallerApproval(ctx context.Context, t Target) (Authorization, 
 	return v.Authorization, err
 }
 
+// ReadPermits loads a strictly parsed, UID-pinned non-secret projection.
+// Callers must independently check the site and exact action before use.
+func ReadPermits(ctx context.Context, api client.Reader, key client.ObjectKey, uid types.UID) ([]Permit, error) {
+	var obj core.ConfigMap
+	if api == nil || key.Name == "" || key.Namespace == "" || uid == "" || api.Get(ctx, key, &obj) != nil || obj.UID != uid || obj.DeletionTimestamp != nil {
+		return nil, ErrDenied
+	}
+	var items []Permit
+	if bad, err := strict.UnmarshalStrict([]byte(obj.Data["permits.json"]), &items); err != nil || len(bad) > 0 {
+		return nil, ErrDenied
+	}
+	return items, nil
+}
+
 func (p Platform) projection(ctx context.Context, t Target) (Permit, error) {
 	if p.CatalogOnly && t.Action != ResolveCatalog {
 		return Permit{}, ErrDenied
 	}
 	reg := p.Access.Registration
 	ns := reg.Credential.Namespace
-	var obj core.ConfigMap
-	if p.API == nil || !p.Site.valid() || reg.Scope != p.Site.Scope || ns == "" || ns == p.Site.Scope.Namespace || p.PolicyUID == "" ||
-		p.API.Get(ctx, client.ObjectKey{Namespace: ns, Name: p.PolicyName}, &obj) != nil || obj.UID != p.PolicyUID || obj.DeletionTimestamp != nil {
+	if !p.Site.valid() || reg.Scope != p.Site.Scope || ns == p.Site.Scope.Namespace {
 		return Permit{}, ErrDenied
 	}
-	var items []Permit
-	if bad, err := strict.UnmarshalStrict([]byte(obj.Data["permits.json"]), &items); err != nil || len(bad) > 0 {
+	items, err := ReadPermits(ctx, p.API, client.ObjectKey{Namespace: ns, Name: p.PolicyName}, p.PolicyUID)
+	if err != nil {
 		return Permit{}, ErrDenied
 	}
 	var match Permit
@@ -150,6 +164,7 @@ func (p Platform) Forward(ctx context.Context, permit Permit, q Command, current
 		return Result{}, ErrDenied
 	}
 	var result Result
+	var recorded issued
 	var err error
 	if q.Target.Action == ResolveCatalog {
 		open := zstack.OpenCatalog()
@@ -157,7 +172,7 @@ func (p Platform) Forward(ctx context.Context, permit Permit, q Command, current
 			open = zsvirt.OpenCatalog()
 		}
 		err = identity.CatalogAccess(p.Access).Verify(ctx, p.API, identity.GatewayCatalog(open), p.Catalog)
-		result = Result{Outcome: c.Completed}
+		result = Result{Outcome: c.Completed, CatalogSHA256: CatalogDigest(p.Catalog)}
 	} else {
 		err = p.Access.WithOperation(ctx, p.API, p.open(q.Target, current), permit.NetworkID, func(api c.Compute) error {
 			if q.Target.Action == CreateVM {
@@ -166,10 +181,25 @@ func (p Platform) Forward(ctx context.Context, permit Permit, q Command, current
 					return ErrDenied
 				}
 			}
+			if p.EvidenceUID != "" && q.Target.Action == CreateVM {
+				pending := Result{Outcome: c.Unknown}
+				if q.Target.Create.Binding.Scope.Platform == c.ZSvirt {
+					pending.TaskID = q.Target.Create.ID
+				}
+				recorded = p.recordIssuance(ctx, api, permit, q, pending)
+				recorded.staging = true
+				if recorded.digest == ([32]byte{}) || permit.MachineInfrastructureUID == "" || p.remember(ctx, permit, pending, recorded) != nil {
+					return ErrDenied
+				}
+				recorded.staging = false
+			}
 			if !current() {
 				return ErrDenied
 			}
 			result, err = perform(ctx, api, permit, q, current)
+			if p.EvidenceUID != "" && (q.Target.Action == CreateVM || q.Target.ReadOf == CreateVM) && err == nil && current() {
+				recorded = p.recordIssuance(ctx, api, permit, q, result)
+			}
 			return err
 		})
 	}
@@ -178,6 +208,9 @@ func (p Platform) Forward(ctx context.Context, permit Permit, q Command, current
 		return Result{}, ErrRevocation
 	}
 	if err != nil {
+		return Result{}, ErrUncertain
+	}
+	if p.remember(ctx, permit, result, recorded) != nil {
 		return Result{}, ErrUncertain
 	}
 	return result, nil
@@ -220,6 +253,12 @@ func perform(ctx context.Context, api c.Compute, p Permit, q Command, current fu
 		op := retirement(t)
 		return settle(ctx, api, op, recycler.RetireVM(ctx, op), current)
 	case ReadOriginal:
+		if t.ReadOf == ResolveMember {
+			return readMember(ctx, api, p, q, current)
+		}
+		if t.ReadOf == RetireVM && t.TaskID == "" {
+			return readRecycle(ctx, api, p, t, current)
+		}
 		if t.TaskID != "" {
 			switch t.ReadOf {
 			case CreateVM:
@@ -255,6 +294,11 @@ func observeOrMaintain(ctx context.Context, api c.Compute, p Permit, t Target, c
 		return Result{Outcome: c.Completed, PlatformCopy: state}, nil
 	}
 	rows, reason := api.LookupVM(ctx, b)
+	// A negative inventory may only inform the original create probe.
+	// Neither a failed lookup nor an empty read is evidence of retirement.
+	if t.Action == ReadOriginal && t.ReadOf == CreateVM && t.TaskID == "" && reason == c.NotFound && len(rows) == 0 && current() {
+		return Result{Outcome: c.Unknown, Reason: c.NotFound}, nil
+	}
 	if reason != c.NoFailure || len(rows) != 1 || rows[0].Binding != b || !rows[0].Protected {
 		return Result{}, ErrUncertain
 	}
@@ -307,4 +351,50 @@ func settle(ctx context.Context, api c.Compute, op c.Operation, submitted c.Rece
 			}
 		}
 	}
+}
+
+// readRecycle is a separate permit, including when the original write was
+// interrupted. Only the adapter can verify ownership and disk disposition.
+func readRecycle(ctx context.Context, api c.Compute, p Permit, t Target, current func() bool) (Result, error) {
+	recycler, ok := api.(c.Recycler)
+	if !ok || p.Target != t || !current() {
+		return Result{}, ErrDenied
+	}
+	v, reason := recycler.InspectRetirement(ctx, t.Create.Binding)
+	r := Result{Outcome: c.Completed, Recycle: &v}
+	if reason != c.NoFailure || v.ImageID != p.ImageID || !r.recycleMatches(t) || !current() || ctx.Err() != nil {
+		return Result{}, ErrUncertain
+	}
+	return r, nil
+}
+
+type memberReader interface {
+	Network(context.Context, network.Key) (cloud.EndpointNetwork, c.Reason)
+	ResolveMember(context.Context, network.Key, c.Operation, c.Receipt) (cloud.Member, c.Reason)
+	VerifyMember(context.Context, network.Key, cloud.Member, bool) c.Reason
+}
+
+func readMember(ctx context.Context, api c.Compute, p Permit, q Command, current func() bool) (Result, error) {
+	svc, ok := api.(memberReader)
+	if !ok || p.Target != q.Target || q.Member == nil || q.Member.Outcome != c.Completed || p.PayloadSHA256 != q.Digest() || !current() {
+		return Result{}, ErrDenied
+	}
+	op := q.Target.Create
+	b := op.Binding
+	k := network.Key{Scope: b.Scope, ClusterUID: b.ClusterUID, NetworkID: p.NetworkID}
+	m := q.Member.Old
+	if m == (cloud.Member{}) {
+		var reason c.Reason
+		m, reason = svc.ResolveMember(ctx, k, op, c.NewReceipt(q.Member.Outcome, q.Target.TaskID, c.NoFailure))
+		if reason != c.NoFailure {
+			return Result{}, ErrUncertain
+		}
+	} else if m.Binding != b || svc.VerifyMember(ctx, k, m, false) != c.NoFailure {
+		return Result{}, ErrDenied
+	}
+	n, reason := svc.Network(ctx, k)
+	if reason != c.NoFailure || m.Binding != b || !n.SupportsMember(k, m) || !current() || ctx.Err() != nil {
+		return Result{}, ErrUncertain
+	}
+	return Result{Outcome: c.Completed, Inventory: &Inventory{Member: m, Network: n}}, nil
 }

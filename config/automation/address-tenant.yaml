@@ -1,0 +1,12 @@
+# Approved tenant namespace only. Bind to the same listener service account.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: capz-address-retirement-reader
+rules:
+- apiGroups: ["infrastructure.cluster.x-k8s.io"]
+  resources: ["zstackclusterrequests", "zstackclusters"]
+  verbs: ["get"]
+- apiGroups: ["cluster.x-k8s.io"]
+  resources: ["clusters"]
+  verbs: ["get"]

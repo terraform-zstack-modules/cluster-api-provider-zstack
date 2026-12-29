@@ -53,7 +53,11 @@ func (cl *Client) verify(ctx context.Context, s Session, p platformReader) error
 	}
 	// Use the non-deleting, resource-version-fenced form of the binding read.
 	// The callback performs no dispatch.
-	if store.WithCreateBinding(ctx, target, g.Operation, func(context.Context, c.Operation) error { return nil }) != nil {
+	if g.RetiringWorker {
+		if g.Mode != Registered || g.Access != gatewayAccess || store.CheckRetiringWorker(ctx, target, g.Operation) != nil {
+			return a.ErrBinding
+		}
+	} else if store.WithCreateBinding(ctx, target, g.Operation, func(context.Context, c.Operation) error { return nil }) != nil {
 		return a.ErrBinding
 	}
 	var z infra.ZStackMachine
@@ -66,7 +70,7 @@ func (cl *Client) verify(ctx context.Context, s Session, p platformReader) error
 	}
 	owner := meta.GetControllerOf(&z)
 	var machine clusterv1.Machine
-	if owner == nil || owner.UID != target.MachineUID || store.Reader.Get(ctx, client.ObjectKey{Namespace: z.Namespace, Name: owner.Name}, &machine) != nil || !exclusive(ctx, store.Reader, &machine, z.Spec.ProviderID) {
+	if owner == nil || owner.UID != target.MachineUID || store.Reader.Get(ctx, client.ObjectKey{Namespace: z.Namespace, Name: owner.Name}, &machine) != nil || !exclusive(ctx, store.Reader, &machine, z.Spec.ProviderID, g.RetiringWorker) {
 		return a.ErrBinding
 	}
 	instance, err := p.lookup(ctx, g)
@@ -88,7 +92,11 @@ func verifyNode(ctx context.Context, s Session, instance c.Instance, machine *cl
 		return a.ErrBinding
 	}
 	check := identity.NodeEvidence{Operation: g.Operation, Instance: instance, Machine: machine, InfrastructureID: providerID, PinnedUID: subject.NodeUID}
-	uid, reason := check.Verify(list.Items)
+	verify := check.Verify
+	if g.RetiringWorker {
+		verify = check.VerifyRetiringWorker
+	}
+	uid, reason := verify(list.Items)
 	if reason != identity.VerifiedNode || uid != subject.NodeUID {
 		return a.ErrBinding
 	}
@@ -131,7 +139,7 @@ func fresh(ctx context.Context, r client.Reader, n *core.Node) bool {
 
 // Pin the entire observed Machine version and reject claims even from
 // deleting peers. An older successful Node UID pin cannot settle a new race.
-func exclusive(ctx context.Context, r client.Reader, want *clusterv1.Machine, id string) bool {
+func exclusive(ctx context.Context, r client.Reader, want *clusterv1.Machine, id string, retiring bool) bool {
 	var machines clusterv1.MachineList
 	if r.List(ctx, &machines, client.InNamespace(want.Namespace)) != nil || machines.Continue != "" {
 		return false
@@ -145,7 +153,7 @@ func exclusive(ctx context.Context, r client.Reader, want *clusterv1.Machine, id
 		if m.UID == want.UID {
 			_, paused := m.Annotations[clusterv1.PausedAnnotation]
 			_, external := m.Annotations[clusterv1.ManagedByAnnotation]
-			found = !paused && !external && m.Name == want.Name && m.ResourceVersion == want.ResourceVersion && m.DeletionTimestamp == nil && m.Status.NodeRef == want.Status.NodeRef && m.Spec.ProviderID == id
+			found = !paused && !external && m.Name == want.Name && m.ResourceVersion == want.ResourceVersion && ((!retiring && m.DeletionTimestamp == nil) || (retiring && identity.RetiringWorker(m))) && m.Status.NodeRef == want.Status.NodeRef && m.Spec.ProviderID == id
 		} else if m.Spec.ProviderID == id || m.Status.NodeRef == want.Status.NodeRef {
 			return false
 		}

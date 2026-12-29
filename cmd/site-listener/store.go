@@ -96,6 +96,7 @@ func (e entry) replacing() bool {
 
 type state struct {
 	Site      site
+	Fenced    bool `json:",omitempty"`
 	Revision  string
 	Members   []cloud.Member
 	Grants    map[string]entry
@@ -105,7 +106,7 @@ type state struct {
 // Grant IDs are tombstoned, including unused grants. Revocation cannot
 // resurrect old credentials or erase a replacement that is still in flight.
 func (s *state) replace(grants []policy) error {
-	if grants == nil {
+	if s.Fenced || grants == nil {
 		return errRejected
 	}
 	next := make(map[string]entry, len(s.Grants))

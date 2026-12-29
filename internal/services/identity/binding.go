@@ -233,7 +233,32 @@ func (s BindingStore) load(ctx context.Context, t BindingTarget, readOnly bool) 
 	return vm, saved, nil
 }
 
+// CheckRetiringWorker is a fenced read. Unlike WithCreateBinding it
+// exposes no dispatch function and can never allocate or change a binding.
+func (s BindingStore) CheckRetiringWorker(ctx context.Context, t BindingTarget, op contracts.Operation) error {
+	vm, record, err := s.load(ctx, t, true)
+	if err != nil {
+		return err
+	}
+	if record.operation() != op {
+		return ErrBindingImmutable
+	}
+	var current infrav1.ZStackMachine
+	if s.Reader.Get(ctx, t.Key, &current) != nil || current.UID != t.InfrastructureUID || current.ResourceVersion != vm.ResourceVersion || current.DeletionTimestamp != nil {
+		return ErrBindingConflict
+	}
+	infra, err := s.checkOwners(ctx, t, &current, false, true)
+	if err != nil || infra.UID != record.InfrastructureClusterUID || contracts.Platform(infra.Spec.Platform) != record.Platform || infra.Spec.Project != record.Project || ctx.Err() != nil {
+		return ErrOwnerMismatch
+	}
+	return nil
+}
+
 func (s BindingStore) owners(ctx context.Context, t BindingTarget, vm *infrav1.ZStackMachine, readOnly bool) (*infrav1.ZStackCluster, error) {
+	return s.checkOwners(ctx, t, vm, readOnly, false)
+}
+
+func (s BindingStore) checkOwners(ctx context.Context, t BindingTarget, vm *infrav1.ZStackMachine, readOnly, retiring bool) (*infrav1.ZStackCluster, error) {
 	owner := metav1.GetControllerOf(vm)
 	if owner == nil || owner.APIVersion != clusterv1.GroupVersion.String() || owner.Kind != "Machine" || owner.UID != t.MachineUID || owner.Name == "" {
 		return nil, ErrOwnerMismatch
@@ -265,20 +290,23 @@ func (s BindingStore) owners(ctx context.Context, t BindingTarget, vm *infrav1.Z
 	if infra.UID == "" || client.ObjectKeyFromObject(&infra) != key || infra.Spec.NetworkID != vm.Spec.NetworkID || !ownedByCluster(&infra, &cluster) {
 		return nil, ErrOwnerMismatch
 	}
-	if !readOnly && !allowBindingWrites(&cluster, &machine, &infra, vm) {
+	if !readOnly && !activeOwners(&cluster, &machine, &infra, vm, retiring) {
 		return nil, ErrBindingUnavailable
 	}
 	return &infra, nil
 }
 
-func allowBindingWrites(cluster *clusterv1.Cluster, machine *clusterv1.Machine, infra *infrav1.ZStackCluster, vm *infrav1.ZStackMachine) bool {
+func activeOwners(cluster *clusterv1.Cluster, machine *clusterv1.Machine, infra *infrav1.ZStackCluster, vm *infrav1.ZStackMachine, retiring bool) bool {
+	if retiring && !RetiringWorker(machine) {
+		return false
+	}
 	if cluster.Spec.Paused != nil && *cluster.Spec.Paused {
 		return false
 	}
 	for _, obj := range []client.Object{vm, machine, cluster, infra} {
 		_, paused := obj.GetAnnotations()[clusterv1.PausedAnnotation]
 		_, external := obj.GetAnnotations()[clusterv1.ManagedByAnnotation]
-		if paused || external || obj.GetDeletionTimestamp() != nil {
+		if paused || external || obj.GetDeletionTimestamp() != nil && (!retiring || obj != machine) {
 			return false
 		}
 	}

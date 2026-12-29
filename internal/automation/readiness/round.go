@@ -138,7 +138,17 @@ func (m Monitor) Query(ctx context.Context) (State, error) {
 type runFunc func(context.Context, cluster.WorkloadReport, string, func(probe.Receipt) error) (cluster.ProbeEvidence, error)
 
 func (m Monitor) Reconcile(ctx context.Context, a cni.Authority) (State, error) {
-	return m.reconcile(ctx, func(ctx context.Context, r cluster.WorkloadReport, id string, save func(probe.Receipt) error) (cluster.ProbeEvidence, error) {
+	return m.runProbe(ctx, a, false)
+}
+
+// Reprobe never reuses a pre-maintenance success for recovery. An earlier
+// attempt without confirmed cleanup continues to block all new writes.
+func (m Monitor) Reprobe(ctx context.Context, a cni.Authority) (State, error) {
+	return m.runProbe(ctx, a, true)
+}
+
+func (m Monitor) runProbe(ctx context.Context, a cni.Authority, fresh bool) (State, error) {
+	return m.round(ctx, fresh, func(ctx context.Context, r cluster.WorkloadReport, id string, save func(probe.Receipt) error) (cluster.ProbeEvidence, error) {
 		token, err := issue(ctx, m.Management, m.Target, a, runner)
 		if err != nil {
 			return cluster.ProbeEvidence{}, err
@@ -148,6 +158,10 @@ func (m Monitor) Reconcile(ctx context.Context, a cni.Authority) (State, error) 
 }
 
 func (m Monitor) reconcile(ctx context.Context, run runFunc) (State, error) {
+	return m.round(ctx, false, run)
+}
+
+func (m Monitor) round(ctx context.Context, fresh bool, run runFunc) (State, error) {
 	r, err := m.report(ctx)
 	if err != nil {
 		return State{}, err
@@ -160,7 +174,7 @@ func (m Monitor) reconcile(ctx context.Context, run runFunc) (State, error) {
 	if h.Latest.Round != "" && !s.CleanupConfirmed {
 		return s, ErrPending
 	}
-	if s.BusinessReady || s.Reason == cluster.ProbeDegraded {
+	if !fresh && (s.BusinessReady || s.Reason == cluster.ProbeDegraded) {
 		return s, nil
 	}
 	if len(r.ProbeMembers()) == 0 || time.Since(r.ObservedAt) > min(m.MaxAge, time.Minute) || r.ObservedAt.After(time.Now()) {

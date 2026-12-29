@@ -51,11 +51,36 @@ const VerifiedNode = "IdentityVerified"
 // Verify returns a UID only on success. Name, annotations and addresses can
 // disprove a match but cannot establish one without the exact providerID.
 func (e NodeEvidence) Verify(nodes []corev1.Node) (types.UID, string) {
+	return e.verify(nodes, false)
+}
+
+const RetirementHook = clusterv1.PreTerminateDeleteHookAnnotationPrefix + "/capz-retirement"
+
+// RetiringWorker narrows a previously authorized retirement to the one
+// Machine held by CAPI. It cannot establish an authorization on its own.
+func RetiringWorker(m *clusterv1.Machine) bool {
+	if m == nil || m.UID == "" || m.DeletionTimestamp == nil || !slices.Contains(m.Finalizers, clusterv1.MachineFinalizer) || m.Annotations[RetirementHook] != string(m.UID) {
+		return false
+	}
+	_, cp := m.Labels[clusterv1.MachineControlPlaneLabel]
+	_, paused := m.Annotations[clusterv1.PausedAnnotation]
+	_, external := m.Annotations[clusterv1.ManagedByAnnotation]
+	return !cp && !paused && !external
+}
+
+func (e NodeEvidence) VerifyRetiringWorker(nodes []corev1.Node) (types.UID, string) {
+	if e.PinnedUID == "" || !RetiringWorker(e.Machine) {
+		return "", "InstanceIdentityMismatch"
+	}
+	return e.verify(nodes, true)
+}
+
+func (e NodeEvidence) verify(nodes []corev1.Node, retiring bool) (types.UID, string) {
 	b := e.Operation.Binding
 	id := ProviderID(b)
 	m := e.Machine
 	if id == "" || e.Operation.Check(b.Scope, c.Create) != c.NoFailure || e.Instance.Binding != b || !e.Instance.Protected || e.Instance.State != c.Present ||
-		m == nil || m.Namespace != b.Scope.Namespace || string(m.UID) != b.MachineUID || m.DeletionTimestamp != nil {
+		m == nil || m.Namespace != b.Scope.Namespace || string(m.UID) != b.MachineUID || m.DeletionTimestamp != nil && !retiring {
 		return "", "InstanceIdentityMismatch"
 	}
 	if e.InfrastructureID != id {

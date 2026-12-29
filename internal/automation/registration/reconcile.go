@@ -49,10 +49,11 @@ type Permit struct {
 type Reconciler struct {
 	Resolver  approval.Resolver
 	SecretUID types.UID
-	// Actor must be the caller's scoped management client, not the manager.
-	Actor    client.Client
-	Template []byte
-	Resolve  func(context.Context, *approval.Plan, lease.Lease) (Permit, error)
+	// Actor is scoped to a tenant. A delegated submission pins its SA name and UID.
+	Submitter delivery.Submitter
+	Actor     client.Client
+	Template  []byte
+	Resolve   func(context.Context, *approval.Plan, lease.Lease) (Permit, error)
 	// Fence must synchronously invalidate the previous CAPZ authorization,
 	// including its issued sessions. It must be idempotent across CAS retries.
 	Fence func(context.Context, History) error
@@ -75,7 +76,7 @@ func (r Reconciler) check(ctx context.Context, p *approval.Plan, l lease.Lease) 
 	}
 	live, err := m.Current(ctx, p)
 	now := time.Now()
-	if err != nil || live != l || !now.Before(a.ValidUntil) || !now.Before(a.LogValidUntil) || !now.Before(p.Approvals.ValidUntil) {
+	if err != nil || live != l || !now.Before(a.ValidUntil) || !now.Before(a.LogValidUntil) || !now.Before(p.PublicationUntil) || !now.Before(p.Approvals.ValidUntil) {
 		return Permit{}, ErrGrant
 	}
 	return a, nil
@@ -134,7 +135,7 @@ func (r Reconciler) submit(ctx context.Context, p *approval.Plan, l lease.Lease)
 	if err != nil {
 		return result, err
 	}
-	j := delivery.Journal{Original: h.Original, Declaration: h.Declaration, Objects: h.Objects, BoundInfrastructure: l.InfrastructureUID}
+	j := delivery.Journal{Submitter: r.Submitter, Original: h.Original, Declaration: h.Declaration, Objects: h.Objects, BoundInfrastructure: l.InfrastructureUID}
 	j.Checkpoint = func(_ context.Context, declaration string, objects map[string]types.UID) error {
 		if declaration == h.Declaration && maps.Equal(objects, h.Objects) {
 			return fence()
@@ -272,7 +273,7 @@ func (r Reconciler) CurrentPublication(ctx context.Context, uid, revision string
 		return false
 	}
 	latest, err := r.load(ctx)
-	if err != nil || latest.records[h.Target.UID].Revision != revision || p.Approvals.ValidUntil.Before(h.Until) {
+	if err != nil || latest.records[h.Target.UID].Revision != revision || p.PublicationUntil.Before(h.Until) || !time.Now().Before(p.Approvals.ValidUntil) {
 		return false
 	}
 	// A refreshed CAPZ scan, SDK or site policy can invalidate a previously

@@ -18,6 +18,11 @@ package cleanup
 
 import (
 	"context"
+	"crypto/sha256"
+	"net/http"
+	"strings"
+
+	c "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/contracts"
 
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/vm"
 )
@@ -37,4 +42,34 @@ func (b Backend) GatewayTag(ctx context.Context, d vm.Delivery, tag string, remo
 		return vm.CopyUnknown, errDenied
 	}
 	return vm.CopyUnknown, b.Delete(ctx, tag, d.Create.ID)
+}
+
+// IssuedTag returns only the unique tag UUID after a fresh binding and
+// two-filter read. The caller supplies a digest of the original SDK encoding.
+func (b Backend) IssuedTag(ctx context.Context, d vm.Delivery, expected [32]byte) string {
+	if expected == ([32]byte{}) || !validID(d.Create.Binding.VMUUID) {
+		return ""
+	}
+	var page struct {
+		Inventories []tag
+		Total       *int
+	}
+	if b.Call(ctx, http.MethodGet, query("system-tags", "resourceUuid="+d.Create.Binding.VMUUID), nil, &page) != c.NoFailure ||
+		page.Total == nil || *page.Total != len(page.Inventories) || len(page.Inventories) >= 100 {
+		return ""
+	}
+	var id string
+	for _, row := range page.Inventories {
+		if !strings.HasPrefix(row.Tag, "userdata::") || sha256.Sum256([]byte(row.Tag)) != expected {
+			continue
+		}
+		if id != "" || !validID(row.UUID) || row.ResourceUUID != d.Create.Binding.VMUUID {
+			return ""
+		}
+		id = row.UUID
+	}
+	if id == "" || b.read(ctx, Grant{Delivery: d, TagUUID: id}) != vm.CopyReadable {
+		return ""
+	}
+	return id
 }

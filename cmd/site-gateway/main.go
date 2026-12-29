@@ -67,6 +67,9 @@ func run() error {
 		return gateway.ErrDenied
 	}
 	defer clear(raw)
+	if os.Getenv("CAPZ_GATEWAY_ISSUER_ONLY") == "1" {
+		return runIssuer(raw)
+	}
 	var cfg config
 	if unknown, e := strict.UnmarshalStrict(raw, &cfg); e != nil || len(unknown) > 0 {
 		return gateway.ErrDenied
