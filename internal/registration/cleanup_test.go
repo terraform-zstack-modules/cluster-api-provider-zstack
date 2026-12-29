@@ -29,6 +29,8 @@ import (
 	"testing"
 	"time"
 
+	wire "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/attestation/wire"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -89,7 +91,7 @@ func (f *fixture) makeProof(op c.Operation) proof {
 	ref := reference{Delivery: d, MachineInfrastructureUID: f.vm.UID, Account: f.g.AccountUUID, TagUUID: strings.Repeat("a", 32), Access: f.g.Evidence.Access, Method: f.g.Evidence.CleanupMethod}
 	now := time.Now().UTC()
 	return proof{Grant: approval{Ref: ref, NodeUID: approvedNode, AllowRemove: true, FullRead: true, ValidUntil: f.g.ValidUntil},
-		Guest: observation{Ref: ref, NodeUID: approvedNode, ObservedAt: now, ValidUntil: now.Add(time.Minute), Outcome: "Consumed", OriginalChannel: "Present", Protected: true}}
+		Guest: observation{Ref: ref, NodeUID: approvedNode, ObservedAt: now, ValidUntil: now.Add(time.Minute), Outcome: "Consumed", OriginalChannel: wire.Present, Protected: true}}
 }
 
 func TestCollectorFences(t *testing.T) {
@@ -117,7 +119,7 @@ func TestCollectorFences(t *testing.T) {
 		"future":                      func(p *proof) { p.Guest.ObservedAt = p.Guest.ValidUntil },
 		"unbounded":                   func(p *proof) { p.Guest.ValidUntil = p.Guest.ValidUntil.Add(time.Hour) },
 		"forged cancel":               func(p *proof) { p.Grant.Cancel = true },
-		"maintenance denied":          func(p *proof) { p.Guest.OriginalChannel = "Absent"; p.Guest.StopStartVerified = true },
+		"maintenance denied":          func(p *proof) { p.Guest.OriginalChannel = wire.Absent; p.Guest.StopStartVerified = true },
 	} {
 		q := p
 		change(&q)
@@ -138,6 +140,7 @@ func TestCollectorFences(t *testing.T) {
 type removalStub struct {
 	p       proof
 	removed atomic.Bool
+	calls   atomic.Int32
 }
 
 func (s *removalStub) serve(w http.ResponseWriter, r *http.Request) {
@@ -158,6 +161,7 @@ func (s *removalStub) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		_, _ = fmt.Fprintf(w, `{"inventories":[{"uuid":%q,"resourceUuid":%q,"resourceType":"VmInstanceVO","type":"System","inherent":false,"tag":"userdata::synthetic"}],"total":1}`, s.p.Grant.Ref.TagUUID, id)
 	case "DELETE tags/" + s.p.Grant.Ref.TagUUID:
+		s.calls.Add(1)
 		s.removed.Store(true)
 		w.WriteHeader(http.StatusNoContent)
 	default:
@@ -242,7 +246,7 @@ func TestRegisteredCleanup(t *testing.T) {
 				t.Fatal("missing targeted removal")
 			}
 			step(vm.CleanupFailed)
-			p.Guest.OriginalChannel = "Absent"
+			p.Guest.OriginalChannel = wire.Absent
 			f.publish(t, p)
 			step(vm.CleanupUnverified)
 			p.Grant.MaintenanceApproved = true
@@ -251,6 +255,73 @@ func TestRegisteredCleanup(t *testing.T) {
 			step(vm.CleanupConfirmed)
 			if err = pool.Close(ctx); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestManagedReadbackNeedsFreshPair(t *testing.T) {
+	for _, platform := range []c.Platform{c.Cloud, c.ZSvirt} {
+		t.Run(string(platform), func(t *testing.T) {
+			f := externalFixture(t, platform)
+			remove := &removalStub{}
+			stub := platformStub{g: f.g, cleanup: remove.serve}
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { stub.handler(t, w, r) }))
+			t.Cleanup(srv.Close)
+			ctx, op := f.setupBinding(t, srv)
+			p := f.makeProof(op)
+			remove.p = p
+			p.Grant.Assurance = CleanupAssurance{Mode: "RegisteredNode", CollectionID: strings.Repeat("a", 32), BootID: "11111111-2222-3333-4444-555555555555", Revision: "r1"}
+			p.Guest.Assurance = p.Grant.Assurance
+			p.Guest.AuditID = strings.Repeat("b", 32)
+			p.Guest.PlatformChannel = wire.Present
+			p.Guest.OriginalChannel = wire.Absent
+			p.Grant.MaintenanceApproved = true
+			p.Guest.StopStartVerified = true
+			f.publish(t, p)
+			d := p.Grant.Ref.Delivery
+			if _, err := f.proof(ctx, d); err == nil {
+				t.Fatal("projected file trusted without active authority")
+			}
+			active := p
+			ctx = WithCleanupCheck(ctx, func(_ context.Context, seen CleanupFiles) bool { return seen == active })
+			pool, err := f.Sessions()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+				defer cancel()
+				if err := pool.Close(cleanup); err != nil {
+					t.Error(err)
+				}
+			})
+			service := vm.BootstrapCleanup{Channel: f.CleanupFor(pool)(ctx), Check: func(context.Context) bool { return true }}
+			rec := vm.CreateRecord{State: vm.Claimed, Delivery: d.Version, Parameters: f.vm.Spec.MachineParameters}
+			rec.Intent.Operation = op
+			step := func(want string) {
+				t.Helper()
+				if got := service.Reconcile(ctx, rec, p.Grant.NodeUID, false); got != want {
+					t.Fatalf("want %s, got %s", want, got)
+				}
+			}
+			step(vm.CleanupPending)
+			step(vm.CleanupUnverified)
+			if remove.calls.Load() != 1 {
+				t.Fatal("repeated deletion")
+			}
+			active.Guest.PlatformChannel = wire.Absent
+			active.Grant.Assurance.CollectionID = strings.Repeat("c", 32)
+			active.Guest.Assurance = active.Grant.Assurance
+			active.Guest.AuditID = strings.Repeat("d", 32)
+			step(vm.CleanupUnverified)
+			f.publish(t, active)
+			step(vm.CleanupConfirmed)
+			active.Guest.Assurance.Mode = "HostWitness"
+			f.publish(t, active)
+			step(vm.CleanupUnverified)
+			if remove.calls.Load() != 1 {
+				t.Fatal("repeated deletion on replay")
 			}
 		})
 	}
