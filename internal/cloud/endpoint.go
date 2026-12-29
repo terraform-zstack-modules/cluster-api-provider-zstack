@@ -28,3 +28,5 @@ type Change = frontend.Change
 type Client = frontend.Client
 type Controls = frontend.Controls
 type Endpoint = frontend.Endpoint
+type EndpointNetwork = frontend.Network
+type EndpointIdentity = frontend.Identity

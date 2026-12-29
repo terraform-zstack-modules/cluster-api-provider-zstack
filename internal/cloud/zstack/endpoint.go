@@ -141,7 +141,7 @@ func (s *session) VerifyMember(ctx context.Context, key network.Key, m EndpointM
 	}
 	matched := false
 	for _, nic := range rows[0].VmNics {
-		if nic.UUID != m.NICID && nic.Ip != m.Address {
+		if nic.L3NetworkUuid != key.NetworkID && nic.UUID != m.NICID && nic.Ip != m.Address {
 			continue
 		}
 		if matched || nic.UUID != m.NICID || nic.Ip != m.Address || nic.L3NetworkUuid != key.NetworkID ||
@@ -154,4 +154,46 @@ func (s *session) VerifyMember(ctx context.Context, key network.Key, m EndpointM
 		return c.Conflict
 	}
 	return s.owner(ctx, b)
+}
+
+// ResolveMember accepts no candidate NIC or address. Discover one under the
+// authenticated session, then verify it again with the protected owner.
+func (s *session) ResolveMember(ctx context.Context, k network.Key, op c.Operation, receipt c.Receipt) (EndpointMember, c.Reason) {
+	var empty EndpointMember
+	b := op.Binding
+	if receipt.Outcome() != c.Completed || op.Check(s.scope, c.Create) != c.NoFailure || b.ClusterUID != k.ClusterUID || !validBinding(b) {
+		return empty, c.PermissionDenied
+	}
+	// Cloud allocates a separate job UUID. A synchronous create has none.
+	if !uuid.MatchString(op.ID) || (receipt.TaskID() != "" && !uuid.MatchString(receipt.TaskID())) {
+		return empty, c.PermissionDenied
+	}
+	n, r := s.Network(ctx, k)
+	if r != c.NoFailure {
+		return empty, r
+	}
+	rows, r := query[view.VmInstanceInventoryView](ctx, s, vmPath, "uuid="+b.VMUUID)
+	if r != c.NoFailure {
+		return empty, r
+	}
+	if len(rows) != 1 || rows[0].UUID != b.VMUUID || rows[0].State != runningMember {
+		return empty, c.Conflict
+	}
+	m := EndpointMember{Binding: b}
+	for _, nic := range rows[0].VmNics {
+		if nic.L3NetworkUuid != k.NetworkID {
+			continue
+		}
+		if m.NICID != "" || !uuid.MatchString(nic.UUID) || nic.State != "enable" || nic.VmInstanceUuid != b.VMUUID {
+			return empty, c.Conflict
+		}
+		m.NICID, m.Address = nic.UUID, nic.Ip
+	}
+	if m.NICID == "" || !n.SupportsMember(k, m) {
+		return empty, c.Conflict
+	}
+	if r = s.VerifyMember(ctx, k, m, true); r != c.NoFailure {
+		return empty, r
+	}
+	return m, c.NoFailure
 }
