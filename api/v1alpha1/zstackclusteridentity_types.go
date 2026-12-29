@@ -39,24 +39,29 @@ type SiteStatus struct {
 	Reason string `json:"reason"`
 }
 
-// ZStackClusterIdentitySpec binds a single backend. Both Secrets live in
+// ZStackClusterIdentitySpec binds a single backend. Referenced Secrets live in
 // the protected manager namespace, never in the applicant namespace.
 // +kubebuilder:validation:XValidation:rule="self == oldSelf",message="register a new identity for another connection"
-// +kubebuilder:validation:XValidation:rule="self.credential.name != self.ca.name",message="use separate credential and CA Secrets"
+// +kubebuilder:validation:XValidation:rule="(has(self.allowInsecureHTTP) && self.allowInsecureHTTP) ? (self.endpoint.matches('^http://(10[.][0-9]{1,3}|172[.](1[6-9]|2[0-9]|3[01])|192[.]168)[.][0-9]{1,3}[.][0-9]{1,3}:[1-9][0-9]{0,4}$') && !has(self.ca) && !has(self.caResourceVersion)) : (self.endpoint.startsWith('https://') && has(self.ca) && has(self.caResourceVersion) && self.credential.name != self.ca.name)",message="use HTTPS with a separate pinned CA or explicitly allow a private HTTP origin without a CA"
 type ZStackClusterIdentitySpec struct {
 	Platform Platform `json:"platform"`
-	// +kubebuilder:validation:Pattern="^https://[^/@?#[:space:]]+$"
+	// +kubebuilder:validation:Pattern="^https?://[^/@?#[:space:]]+$"
 	// +kubebuilder:validation:MaxLength=512
 	Endpoint string `json:"endpoint"`
+	// AllowInsecureHTTP permits plaintext only to the registered private IPv4 address and port.
+	// +optional
+	AllowInsecureHTTP bool `json:"allowInsecureHTTP,omitempty"`
 	// +kubebuilder:validation:Pattern="^[0-9]+([.][0-9]+){2,3}$"
 	// +kubebuilder:validation:MaxLength=64
 	ServerVersion string        `json:"serverVersion"`
 	Credential    SiteReference `json:"credential"`
-	CA            SiteReference `json:"ca"`
+	// +optional
+	CA SiteReference `json:"ca,omitzero"`
 	// An in-place trust change requires a new registration.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=128
-	CAResourceVersion string `json:"caResourceVersion"`
+	// +optional
+	CAResourceVersion string `json:"caResourceVersion,omitempty"`
 }
 
 // +kubebuilder:object:root=true

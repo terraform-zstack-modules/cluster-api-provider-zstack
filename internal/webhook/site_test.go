@@ -112,6 +112,32 @@ func TestSiteAuthorization(t *testing.T) {
 	}}
 	must(api.Create(ctx, policy))
 	reader := SiteReader{API: api, SystemNamespace: site.Name}
+	plain := &infrav1.ZStackClusterIdentity{ObjectMeta: metav1.ObjectMeta{Name: "private"}, Spec: id.Spec}
+	plain.Spec.Endpoint = "http://172.16.0.1:8080"
+	plain.Spec.CA = infrav1.SiteReference{}
+	plain.Spec.CAResourceVersion = ""
+	plain.Spec.AllowInsecureHTTP = true
+	for name, mutate := range map[string]func(*infrav1.ZStackClusterIdentitySpec){
+		"implicit":   func(s *infrav1.ZStackClusterIdentitySpec) { s.AllowInsecureHTTP = false },
+		"public":     func(s *infrav1.ZStackClusterIdentitySpec) { s.Endpoint = "http://192.0.2.1:80" },
+		"mixed":      func(s *infrav1.ZStackClusterIdentitySpec) { s.CA = ref(ca); s.CAResourceVersion = ca.ResourceVersion },
+		"missing-ca": func(s *infrav1.ZStackClusterIdentitySpec) { s.Endpoint = id.Spec.Endpoint; s.AllowInsecureHTTP = false },
+	} {
+		bad := plain.DeepCopy()
+		mutate(&bad.Spec)
+		if err := api.Create(ctx, bad); !apierrors.IsInvalid(err) {
+			t.Fatalf("%s: wanted invalid identity, got %v", name, err)
+		}
+	}
+	must(api.Create(ctx, plain))
+	privatePolicy := &infrav1.ZStackResourcePolicy{ObjectMeta: metav1.ObjectMeta{Name: "private-project"}, Spec: policy.Spec}
+	privatePolicy.Spec.IdentityRef = ref(plain)
+	must(api.Create(ctx, privatePolicy))
+	grant, err := reader.Resolve(ctx, team.Name, plain.Name, privatePolicy.Name, now)
+	must(err)
+	if !grant.Identity.AllowInsecureHTTP || grant.Binding.ConnectionID != string(plain.UID) {
+		t.Fatal("missing protected HTTP identity")
+	}
 	resolve := func() SiteBinding {
 		t.Helper()
 		grant, err := reader.Resolve(ctx, team.Name, id.Name, policy.Name, now)
