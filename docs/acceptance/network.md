@@ -38,4 +38,4 @@ go run ./test/workload/probe/cmd -apply -target "$TARGET" -report "$REPORT" \
 
 ## 验证边界
 
-设置项目 envtest 资产后，运行 `go test -count=1 ./internal/services/cluster ./test/workload/probe/...`。合成测试覆盖调度冲突、拉取策略漂移、特殊容忍、错误响应、DNS 失败、身份变化、降级和过期。envtest 核对 API 准入、UID 删除前置条件和同名替代对象保护。上述结果无法证明真实调度、跨节点转发、服务解析、镜像预置或公网隔离，须另行执行授权现场验收。
+设置项目 envtest 资产后，运行 `go test -count=1 ./internal/services/cluster ./internal/automation/readiness/... ./test/workload/probe/...`。合成测试覆盖调度冲突、拉取策略漂移、特殊容忍、错误响应、DNS 失败、身份变化、降级和过期。envtest 核对 API 准入、UID 删除前置条件和同名替代对象保护。上述结果无法证明真实调度、跨节点转发、服务解析、镜像预置或公网隔离，须另行执行授权现场验收。

@@ -171,3 +171,15 @@ func (s *Status) evaluate(log []cluster.ProbeEvidence, now time.Time, age time.D
 	s.Phase = "Available"
 	s.BusinessReady = true
 }
+
+// ProbeStatus applies the same read-only decision to a complete, protected
+// workload observation. It performs no API calls or ledger writes.
+func ProbeStatus(report cluster.WorkloadReport, latest cluster.ProbeEvidence, now time.Time, age time.Duration) Status {
+	s := Status{ClusterUID: report.ClusterUID, Report: report}
+	var log []cluster.ProbeEvidence
+	if latest.Round != "" {
+		log = []cluster.ProbeEvidence{latest}
+	}
+	s.evaluate(log, now, age)
+	return s
+}
