@@ -152,8 +152,11 @@ func (s Store) Authorize(ctx context.Context, req identity.Request) (identity.Re
 		req.ConnectionSecret.Namespace != g.Namespace || req.ConnectionSecret.Name != g.Credential || (req.Bound != nil && *req.Bound != g.scope()) {
 		return identity.Registration{}, identity.ErrAccessDenied
 	}
-	return identity.Registration{Scope: g.scope(), Tenant: g.Tenant, Endpoint: g.Endpoint, Credential: req.ConnectionSecret,
-		CA: client.ObjectKey{Namespace: g.Namespace, Name: g.CA}, VersionVerified: true}, nil
+	reg := identity.Registration{Scope: g.scope(), Tenant: g.Tenant, Endpoint: g.Endpoint, AllowInsecureHTTP: g.AllowInsecureHTTP, Credential: req.ConnectionSecret, VersionVerified: true}
+	if !g.AllowInsecureHTTP {
+		reg.CA = client.ObjectKey{Namespace: g.Namespace, Name: g.CA}
+	}
+	return reg, nil
 }
 
 // APICheckApiPermissionMsg resolves class names, not SDK action names.

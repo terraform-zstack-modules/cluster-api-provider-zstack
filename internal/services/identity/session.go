@@ -208,7 +208,7 @@ func (p *Pool) prepare(ctx context.Context, s *slot, reg Registration, m materia
 			return err
 		}
 	}
-	hc, err := newHTTPClient(reg.Endpoint, m.ca, p.timeout)
+	hc, err := reg.NewHTTPClient(m.ca, p.timeout)
 	if err != nil {
 		return err
 	}

@@ -4,8 +4,8 @@
 
 ## 登记顺序
 
-1. 在受保护的管理器命名空间分别创建凭据和 CA Secret。禁止向租户授予该命名空间的工作负载、服务账号或 Secret 权限，也不要向租户授予 Namespace 和站点对象的写权限。管理器的 ClusterRole 仅新增读取 Namespace、读取两个站点对象和修补其 status 的权限。平台 Secret 沿用单条 get。
-2. 核验后端 HTTPS 源、证书链、主机名和服务端版本。登记身份后读回它的 UID，作为目录、导入记录和会话的 `connectionID`。不得用 Secret 名称、用户填写的 ID 或地址替代。
+1. 在受保护的管理器命名空间创建凭据 Secret，使用 HTTPS 时另建 CA Secret。禁止向租户授予该命名空间的工作负载、服务账号或 Secret 权限，也不要向租户授予 Namespace 和站点对象的写权限。管理器的 ClusterRole 仅新增读取 Namespace、读取两个站点对象和修补其 status 的权限。平台 Secret 沿用单条 get。
+2. 核验服务端版本及 HTTPS 源、证书链和主机名。仅支持 HTTP 的隔离管理网按[连接限制](connection.md)登记，在新身份的 `spec` 设置 `allowInsecureHTTP: true` 和 HTTP 源站，省略 `ca` 与 `caResourceVersion`。先更新 CRD、准入和管理器，再创建该身份。登记身份后读回它的 UID，作为目录、导入记录和会话的 `connectionID`。不得用 Secret 名称、用户填写的 ID 或地址替代。
 3. 核验目标 Namespace 的 UID 和系统维护的 `kubernetes.io/metadata.name` 标签。使用下例中的字段创建策略。允许多个申请共享一条有效策略，节点额度合计控制面和工作节点。另一个命名空间需要另一条策略。
 
 示例仅展示字段关系。所有 UID、资源版本、地址、版本和有效期均须使用实际核验值。示例不代表该组合已通过平台验收。

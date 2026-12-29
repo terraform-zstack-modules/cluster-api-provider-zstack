@@ -194,9 +194,12 @@ func (p *Plan) online(ctx context.Context, r *Resolver, f Profile) error {
 	if q.Scope.Platform == c.ZSvirt {
 		open = zsvirt.OpenCatalog()
 	}
-	access := identity.CatalogAccess{Registration: identity.Registration{Tenant: p.Request.Namespace, Scope: q.Scope, Endpoint: i.Endpoint,
-		Credential: client.ObjectKey{Namespace: r.SystemNamespace, Name: i.Credential.Name}, CA: client.ObjectKey{Namespace: r.SystemNamespace, Name: i.CA.Name}, VersionVerified: true},
+	access := identity.CatalogAccess{Registration: identity.Registration{Tenant: p.Request.Namespace, Scope: q.Scope, Endpoint: i.Endpoint, AllowInsecureHTTP: i.AllowInsecureHTTP,
+		Credential: client.ObjectKey{Namespace: r.SystemNamespace, Name: i.Credential.Name}, VersionVerified: true},
 		CredentialUID: types.UID(i.Credential.UID), CAUID: types.UID(i.CA.UID), CredentialVersion: g.Binding.CredentialResourceVersion, CAVersion: i.CAResourceVersion}
+	if !i.AllowInsecureHTTP {
+		access.Registration.CA = client.ObjectKey{Namespace: r.SystemNamespace, Name: i.CA.Name}
+	}
 	if err := access.Verify(ctx, r.Reader, open, q); err != nil {
 		if errors.Is(err, identity.ErrRevocationPending) {
 			return err

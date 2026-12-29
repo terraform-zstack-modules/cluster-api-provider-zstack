@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 // Package zstack translates the account-scoped Cloud SDK protocol over an
-// identity-managed HTTPS transport. It never instantiates the SDK HTTP client.
+// identity-managed transport. It never instantiates the SDK HTTP client.
 package zstack
 
 import (
@@ -83,7 +83,7 @@ var uuid = regexp.MustCompile("^[0-9a-f]{32}$")
 // are JSON with accountName, userName and password for a project sub-user.
 func NewOpen(resolve Resolve) identity.Open {
 	return func(ctx context.Context, reg identity.Registration, client *http.Client, credentials identity.Credentials) (identity.Session, error) {
-		if resolve == nil || client == nil || !strings.HasPrefix(reg.Endpoint, "https://") ||
+		if resolve == nil || client == nil || !reg.AllowsClient(client) ||
 			reg.Scope.Platform != c.Cloud || !reg.VersionVerified {
 			return nil, identity.ErrTargetDenied
 		}

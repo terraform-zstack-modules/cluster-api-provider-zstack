@@ -39,8 +39,8 @@ type CatalogAccess struct {
 func (a CatalogAccess) Verify(ctx context.Context, api client.Reader, open Open, q cloud.CatalogQuery) (err error) {
 	reg := a.Registration
 	if api == nil || open == nil || !reg.VersionVerified || reg.Scope != q.Scope ||
-		reg.Credential.Namespace == reg.Scope.Namespace || reg.Credential.Namespace != reg.CA.Namespace || reg.CA == reg.Credential ||
-		blank(reg.Tenant, reg.Credential.Namespace, reg.Credential.Name, reg.CA.Name, reg.Scope.Namespace, reg.Scope.Project, reg.Scope.ConnectionID) {
+		reg.Credential.Namespace == reg.Scope.Namespace || !reg.ValidTrust() ||
+		blank(reg.Tenant, reg.Credential.Namespace, reg.Credential.Name, reg.Scope.Namespace, reg.Scope.Project, reg.Scope.ConnectionID) {
 		return ErrAccessDenied
 	}
 	const timeout = 15 * time.Second
@@ -55,7 +55,7 @@ func (a CatalogAccess) Verify(ctx context.Context, api client.Reader, open Open,
 	if material.versions != expected {
 		return ErrConnectionChanged
 	}
-	hc, err := newHTTPClient(reg.Endpoint, material.ca, timeout)
+	hc, err := reg.NewHTTPClient(material.ca, timeout)
 	if err != nil {
 		return err
 	}

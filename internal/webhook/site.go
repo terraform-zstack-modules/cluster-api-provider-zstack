@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	infrav1 "github.com/terraform-zstack-modules/cluster-api-provider-zstack/api/v1alpha1"
+	platform "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/identity"
 )
 
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get
@@ -86,11 +87,7 @@ func (r SiteReader) Resolve(ctx context.Context, namespace, identityName, policy
 		return SiteGrant{}, ErrSiteDenied
 	}
 	var identity infrav1.ZStackClusterIdentity
-	if r.API.Get(ctx, client.ObjectKey{Name: identityName}, &identity) != nil || !matches(&identity, p.IdentityRef) ||
-		!trustedOrigin(identity.Spec.Endpoint) || identity.Spec.Credential.Name == identity.Spec.CA.Name {
-		return SiteGrant{}, ErrSiteDenied
-	}
-	if ca := r.secretVersion(ctx, identity.Spec.CA); ca == "" || ca != identity.Spec.CAResourceVersion {
+	if r.API.Get(ctx, client.ObjectKey{Name: identityName}, &identity) != nil || !matches(&identity, p.IdentityRef) || !r.trusts(ctx, identity.Spec) {
 		return SiteGrant{}, ErrSiteDenied
 	}
 	credential := r.secretVersion(ctx, identity.Spec.Credential)
@@ -139,6 +136,13 @@ func (r SiteReader) secretVersion(ctx context.Context, ref infrav1.SiteReference
 		return ""
 	}
 	return meta.ResourceVersion
+}
+
+func (r SiteReader) trusts(ctx context.Context, spec infrav1.ZStackClusterIdentitySpec) bool {
+	if spec.AllowInsecureHTTP {
+		return platform.PrivateHTTPOrigin(spec.Endpoint) && spec.CA == (infrav1.SiteReference{}) && spec.CAResourceVersion == ""
+	}
+	return trustedOrigin(spec.Endpoint) && spec.Credential.Name != spec.CA.Name && spec.CAResourceVersion != "" && r.secretVersion(ctx, spec.CA) == spec.CAResourceVersion
 }
 
 func trustedOrigin(raw string) bool {

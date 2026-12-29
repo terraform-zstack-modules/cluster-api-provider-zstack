@@ -2,6 +2,8 @@
 
 管理器按只读登记文件选择平台。只有管理员能签发和替换登记、平台凭据、CA 和逐机证据。管理器仅挂载只读卷，不允许业务租户取得平台凭据或修改受保护的绑定。文件使用绝对路径，普通文件不大于 1 MiB，不含写入权限位，JSON 拒绝重复和未知字段。轮转使用原子替换，保留相同后端的 connectionID，重新登记到另一后端必须换 ID。
 
+每条授权默认使用 HTTPS 和 `caSecret`。仅在[平台 HTTP 例外](../../docs/design/connection.md)适用时，在该条授权中设置 `"allowInsecureHTTP": true`、`"endpoint": "http://192.168.10.20:8080"` 并省略 `caSecret`。该传输会暴露凭据和会话，不能用于不受控网络。
+
 ## 选择版本
 
 - [version 1](../../docs/design/registration.md) 保持 Cloud managed 首机预留、计算规格和单独回收授权，无逐机撤除能力。

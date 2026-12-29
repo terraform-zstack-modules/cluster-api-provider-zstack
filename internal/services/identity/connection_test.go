@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -40,6 +41,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/contracts"
 )
 
@@ -204,14 +206,14 @@ func TestHTTPOriginAndTLS(t *testing.T) {
 	defer srv.Close()
 	ca := certificate(srv.Certificate())
 	for _, endpoint := range []string{"http://example.invalid", "https://user@example.invalid", "https://example.invalid/?token=secret"} {
-		if _, err := newHTTPClient(endpoint, ca, time.Second); err != ErrTargetDenied {
+		if _, err := (Registration{Endpoint: endpoint}).NewHTTPClient(ca, time.Second); err != ErrTargetDenied {
 			t.Fatalf("unexpected target result: %v", err)
 		}
 	}
-	if _, err := newHTTPClient(srv.URL, []byte("malformed"), time.Second); err != ErrTLSUntrusted {
+	if _, err := (Registration{Endpoint: srv.URL}).NewHTTPClient([]byte("malformed"), time.Second); err != ErrTLSUntrusted {
 		t.Fatal(err)
 	}
-	hc, err := newHTTPClient(srv.URL, ca, 5*time.Second)
+	hc, err := (Registration{Endpoint: srv.URL}).NewHTTPClient(ca, 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,5 +266,115 @@ func TestWrongCABlocksLogin(t *testing.T) {
 	}
 	if got := p.WithSession(t.Context(), s.req, nil); got != ErrTLSUntrusted || requests.Load() != 0 {
 		t.Fatalf("TLS mismatch produced %v and %d requests", got, requests.Load())
+	}
+}
+
+func TestPrivateHTTPOrigin(t *testing.T) {
+	for _, address := range []string{"10.0.0.1:1", "172.16.0.1:443", "172.31.255.254:65535", "192.168.2.4:80"} {
+		if !PrivateHTTPOrigin("http://" + address) {
+			t.Errorf("refused %s", address)
+		}
+	}
+	for _, address := range []string{"10.1.2.3", "10.1.2.3:0", "10.1.2.3:65536", "10.1.2.3:080", "10.1.2.3:80/", "10.1.2.3:80#", "10.1.2.3:80?", "user@10.1.2.3:80", "[fd01::1]:80", "[::ffff:10.1.2.3]:80", "127.0.0.1:80", "169.254.169.254:80", "192.0.2.1:80", "172.32.1.1:80", "cloud.local:80", "10.0.999.1:80"} {
+		if PrivateHTTPOrigin("http://" + address) {
+			t.Errorf("accepted %s", address)
+		}
+	}
+}
+
+func TestPrivateHTTPClient(t *testing.T) {
+	const origin = "http://10.1.2.3:8080"
+	s := source(t, contracts.Cloud)
+	s.reg.Endpoint = origin
+	s.reg.CA = types.NamespacedName{}
+	auth := Authorize(s.authorize)
+	if _, err := auth.resolve(t.Context(), s.req); err != ErrAccessDenied {
+		t.Fatal("implicit HTTP")
+	}
+	s.reg.AllowInsecureHTTP = true
+	reg, err := auth.resolve(t.Context(), s.req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := readMaterial(t.Context(), s.reader, reg)
+	if err != nil || s.reader.reads != 1 || m.versions.ca != (revision{}) {
+		t.Fatal("expected credentials only")
+	}
+	if _, err = reg.NewHTTPClient([]byte("unexpected CA"), time.Second); err != ErrTargetDenied {
+		t.Fatal("ambiguous CA")
+	}
+	hc, err := reg.NewHTTPClient(nil, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hc.CloseIdleConnections()
+	if !reg.AllowsClient(hc) || reg.AllowsClient(http.DefaultClient) {
+		t.Fatal("client isolation")
+	}
+	tr := hc.Transport.(lockedTransport)
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Host != "10.1.2.3:8080" || r.TLS != nil {
+			t.Error("unexpected peer")
+		}
+		http.Redirect(w, r, "/unexpected", http.StatusFound)
+	}))
+	defer srv.Close()
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr != "10.1.2.3:8080" {
+			t.Error("unexpected destination")
+			return nil, ErrTargetDenied
+		}
+		return new(net.Dialer).DialContext(ctx, network, srv.Listener.Addr().String())
+	}
+	for _, url := range []string{origin, "https://10.1.2.3:8080", "http://10.1.2.4:8080", "http://10.1.2.3:8081"} {
+		req, e := http.NewRequestWithContext(t.Context(), http.MethodGet, url, nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		resp, e := hc.Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if !errors.Is(e, ErrTargetDenied) {
+			t.Errorf("accepted redirect or wrong origin %s: %v", url, e)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatal("unexpected dispatch count")
+	}
+}
+
+func TestPrivateHTTPCatalogPinsCredential(t *testing.T) {
+	s := source(t, contracts.ZSvirt)
+	reg := s.reg
+	reg.Endpoint = "http://192.168.1.1:8080"
+	reg.AllowInsecureHTTP = true
+	reg.CA = types.NamespacedName{}
+	reg.Credential.Namespace = "operator"
+	secret := testSecret(reg.Credential, credentialKey, []byte(marker))
+	s.reader.objects = map[types.NamespacedName]*corev1.Secret{reg.Credential: secret}
+	a := CatalogAccess{Registration: reg, CredentialUID: secret.UID, CredentialVersion: secret.ResourceVersion}
+	q := cloud.CatalogQuery{Scope: reg.Scope}
+	calls := 0
+	open := func(_ context.Context, got Registration, hc *http.Client, c Credentials) (Session, error) {
+		calls++
+		if got != reg || !got.AllowsClient(hc) || string(c.Bytes()) != marker {
+			t.Fatal("invalid catalog material")
+		}
+		return nil, ErrCredentialExpired
+	}
+	if err := a.Verify(t.Context(), s.reader, open, q); err != ErrCredentialExpired || calls != 1 {
+		t.Fatal("expected login with pinned credentials", err)
+	}
+	a.CAUID = "stale"
+	if err := a.Verify(t.Context(), s.reader, open, q); err != ErrConnectionChanged || calls != 1 {
+		t.Fatal("accepted stale CA", err)
+	}
+	a.CAUID = ""
+	secret.ResourceVersion = "v2"
+	if err := a.Verify(t.Context(), s.reader, open, q); err != ErrConnectionChanged || calls != 1 {
+		t.Fatal("accepted stale credentials", err)
 	}
 }

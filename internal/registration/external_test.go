@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -175,8 +176,8 @@ type platformStub struct {
 
 func (s *platformStub) handler(t *testing.T, w http.ResponseWriter, r *http.Request) {
 	g := s.g
-	if r.TLS == nil {
-		t.Error("missing TLS")
+	if (r.TLS == nil) != g.AllowInsecureHTTP {
+		t.Error("unexpected transport")
 	}
 	const sid = "99999999999999999999999999999999"
 	const user = "66666666666666666666666666666666"
@@ -253,17 +254,54 @@ func (s *platformStub) permissions(t *testing.T, w http.ResponseWriter, r *http.
 }
 
 func TestExternalSession(t *testing.T) {
+	testSession(t, "")
+}
+
+// Bind only on an explicitly selected, isolated test host. The fixture
+// exercises both platform adapters over the wire with synthetic credentials.
+func TestPrivateHTTPSession(t *testing.T) {
+	ip := os.Getenv("CAPZ_HTTP_TEST_BIND")
+	if ip == "" {
+		t.Skip("set CAPZ_HTTP_TEST_BIND to a private test interface IPv4")
+	}
+	if !identity.PrivateHTTPOrigin("http://" + ip + ":80") {
+		t.Fatal("invalid test address")
+	}
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	testSession(t, ip)
+}
+
+func testSession(t *testing.T, ip string) {
 	for _, platform := range []c.Platform{c.Cloud, c.ZSvirt} {
 		t.Run(string(platform), func(t *testing.T) {
 			f := externalFixture(t, platform)
+			if ip != "" {
+				f.g.AllowInsecureHTTP = true
+				f.g.CA = ""
+			}
 			g := f.g
 			stub := &platformStub{g: g}
-			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { stub.handler(t, w, r) }))
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { stub.handler(t, w, r) })
+			var srv *httptest.Server
+			if ip == "" {
+				srv = httptest.NewTLSServer(handler)
+			} else {
+				l, err := net.Listen("tcp4", net.JoinHostPort(ip, "0"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				srv = &httptest.Server{Listener: l, Config: &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}}
+				srv.Start()
+			}
 			defer srv.Close()
 			f.g.Endpoint = srv.URL
 			f.writeExternal(t)
 			ca, login := f.secrets(srv)
-			f.Reader = fake.NewClientBuilder().WithObjects(ca, login).Build()
+			builder := fake.NewClientBuilder().WithObjects(login)
+			if ca != nil {
+				builder.WithObjects(ca)
+			}
+			f.Reader = builder.Build()
 			pool, err := f.Sessions()
 			if err != nil {
 				t.Fatal(err)
@@ -316,12 +354,15 @@ func (f *fixture) secrets(srv *httptest.Server) (*corev1.Secret, *corev1.Secret)
 	secret := func(name, key string, data []byte) *corev1.Secret {
 		return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: g.Namespace, Name: name, UID: types.UID(name)}, Data: map[string][]byte{key: data}}
 	}
-	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	var ca *corev1.Secret
+	if !g.AllowInsecureHTTP {
+		ca = secret(g.CA, "ca.crt", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}))
+	}
 	cred := `{"accountName":"demo","userName":"synthetic","password":"synthetic"}`
 	if g.Platform == c.ZSvirt {
 		cred = `{"accountName":"demo","password":"synthetic"}`
 	}
-	return secret(g.CA, "ca.crt", ca), secret(g.Credential, "credentials", []byte(cred))
+	return ca, secret(g.Credential, "credentials", []byte(cred))
 }
 
 func TestDualRegistrationExample(t *testing.T) {
