@@ -2,9 +2,15 @@
 
 适用格式为 `capz-unattended/v1`。使用 [unattended](../../test/internal/unattended/ledger.go) 记录预授权后的正常旅程。[v0.2 campaign](../../test/internal/campaign/campaign.go) 的固定档案继续独立回放。合成样例不能计入现场轮次。
 
+## 站点授权范围
+
+按[站点部署说明](../../config/automation/README.md)配置独立的提交、扩缩、许可签发和地址观察身份。使用受保护的原始创建记录、Machine 和 Node UID、VM UUID、ProviderID、当前 BootID 及新鲜 Lease 核对节点。按原业务 API 的 Pod 身份发起单次挑战。引导清理必须同时核对平台原副本、来宾原通道、凭据撤销和原控制器签收。
+
+本版检查 CAPZ 管理器和 Gateway 自有输出、登录与逐次注销。独立逐机公钥登记、平台全量会话以及平台和计算节点内部日志取证留待后续版本。计算节点无需安装新 Agent。下文的无登录审计针对本次交付是否有人工介入，必须由独立来源提供。
+
 ## 冻结与保管
 
-1. 安全管理员先在站点配置项目权限、网络与地址池、身份与策略、签收物料、可信宿主通道、维护窗口、日志和可信时钟。禁止为待建机器或集群预填凭据、回执或观测。独立审核人按平台冻结 Plan，锁定 SiteUID、连接、项目、服务端与 SDK 版本、Kubernetes 版本、入口模式、候选索引、管理盘、节点盘与模板摘要、时间窗及三类实际主体指纹。固定操作表使用 [Allowed()](../../test/internal/unattended/journey.go)，不可按结果补充。站点主体映射必须独立核验登录身份和真实权限，不能照抄待测控制器输出。
+1. 安全管理员先在站点配置项目权限、网络与地址池、身份与策略、签收物料、受信业务 API 与节点观测通道、维护窗口、日志和可信时钟。禁止为待建机器或集群预填凭据、回执或观测。独立审核人按平台冻结 Plan，锁定 SiteUID、连接、项目、服务端与 SDK 版本、Kubernetes 版本、入口模式、候选索引、管理盘、节点盘与模板摘要、时间窗及三类实际主体指纹。固定操作表使用 [Allowed()](../../test/internal/unattended/journey.go)，不可按结果补充。站点主体映射必须独立核验登录身份和真实权限，不能照抄待测控制器输出。
 2. 初始化 `ledger := unattended.Ledger{Plan: plan}`，独立保存 `ledger.Checkpoint()`。按真实顺序记录每次尝试。每轮先冻结 Attempt 中除 Sources 外的输入，计算 `unattended.SummaryDigest(attempt)`。为七种来源分别制作 Capture，包含批准的计划摘要、平台、SiteUID、尝试 ID、Kind、Summary 和该来源原件的 OriginDigest。用 `unattended.Digest(raw)` 对归档的 Capture 原始 JSON 字节计算摘要并加入 Sources。原件应由独立审计系统签收，台账仅含脱敏数据。
 3. 调用 `next, err := ledger.Append(previous, attempt)`。核对旧检查点，持久化整个台账与只增档案，并用独立存储的比较交换保存 next，冲突时读回原件。检查点包含计划摘要、末项摘要和总轮数。每条记录绑定序号、前项及失败后的 RetryFor。禁止从待审台账自行重算期望检查点。追加只记录事实，不代表已签收。
 

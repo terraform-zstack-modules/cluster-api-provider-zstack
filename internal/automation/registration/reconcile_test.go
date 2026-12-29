@@ -17,6 +17,7 @@ limitations under the License.
 package registration
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -34,10 +35,13 @@ import (
 	"time"
 
 	. "github.com/onsi/gomega"
+	auth "k8s.io/api/authentication/v1"
 	core "k8s.io/api/core/v1"
+	rbac "k8s.io/api/rbac/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/rest"
 	capi "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -149,10 +153,42 @@ func (b *backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func decode(s string, v any) bool { return json.Unmarshal([]byte(s), v) == nil }
 func TestManagedSubmission(t *testing.T) {
 	for _, platform := range []c.Platform{c.Cloud, c.ZSvirt} {
-		t.Run(string(platform), func(t *testing.T) { run(t, platform) })
+		t.Run(string(platform), func(t *testing.T) { run(t, platform, false) })
 	}
 }
-func run(t *testing.T, platform c.Platform) {
+func TestDelegatedSubmission(t *testing.T) { run(t, c.Cloud, true) }
+
+func submitAccount(t *testing.T, cfg *rest.Config) (client.Client, d.Submitter) {
+	t.Helper()
+	g := NewWithT(t)
+	api, err := client.New(cfg, client.Options{})
+	g.Expect(err).NotTo(HaveOccurred())
+	ctx := t.Context()
+	sa := &core.ServiceAccount{ObjectMeta: meta.ObjectMeta{Name: "submit", Namespace: firstTeam}}
+	g.Expect(api.Create(ctx, sa)).To(Succeed())
+	raw, err := os.ReadFile("../../../config/automation/tenant.yaml")
+	g.Expect(err).NotTo(HaveOccurred())
+	decode := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(raw), 4096)
+	for {
+		var role rbac.Role
+		g.Expect(decode.Decode(&role)).To(Succeed())
+		if role.Name != "capz-registered-submitter" {
+			continue
+		}
+		role.Namespace = firstTeam
+		g.Expect(api.Create(ctx, &role)).To(Succeed())
+		g.Expect(api.Create(ctx, &rbac.RoleBinding{ObjectMeta: meta.ObjectMeta{Name: role.Name, Namespace: firstTeam}, RoleRef: rbac.RoleRef{APIGroup: rbac.GroupName, Kind: "Role", Name: role.Name}, Subjects: []rbac.Subject{{Kind: "ServiceAccount", Namespace: firstTeam, Name: sa.Name}}})).To(Succeed())
+		break
+	}
+	token := &auth.TokenRequest{}
+	g.Expect(api.SubResource("token").Create(ctx, sa, token)).To(Succeed())
+	scoped := rest.AnonymousClientConfig(cfg)
+	scoped.BearerToken = token.Status.Token
+	actor, err := client.New(scoped, client.Options{})
+	g.Expect(err).NotTo(HaveOccurred())
+	return actor, d.Submitter{Name: sa.Name, UID: string(sa.UID)}
+}
+func run(t *testing.T, platform c.Platform, delegated bool) {
 	g := NewWithT(t)
 	scheme := runtime.NewScheme()
 	g.Expect(core.AddToScheme(scheme)).To(Succeed())
@@ -185,7 +221,12 @@ func run(t *testing.T, platform c.Platform) {
 	actorcfg.Impersonate = rest.ImpersonationConfig{UserName: firstTeam, UID: "team-a-uid", Groups: []string{"system:masters"}}
 	actor, err := client.New(actorcfg, client.Options{})
 	g.Expect(err).NotTo(HaveOccurred())
-	testPlatform(t, api, newAPI(), actor, platform)
+	writer := actor
+	var subject d.Submitter
+	if delegated {
+		writer, subject = submitAccount(t, cfg)
+	}
+	testPlatform(t, api, newAPI(), actor, writer, subject, platform)
 }
 func encoded(t *testing.T, v any) string {
 	t.Helper()
@@ -196,7 +237,7 @@ func encoded(t *testing.T, v any) string {
 	return string(raw)
 }
 
-func testPlatform(t *testing.T, api, other, actor client.Client, platform c.Platform) {
+func testPlatform(t *testing.T, api, other, actor, writer client.Client, subject d.Submitter, platform c.Platform) {
 	g, ctx := NewWithT(t), t.Context()
 	create := func(obj client.Object) { t.Helper(); g.Expect(api.Create(ctx, obj)).To(Succeed()) }
 	key := func(name string) meta.ObjectMeta {
@@ -280,7 +321,7 @@ func testPlatform(t *testing.T, api, other, actor client.Client, platform c.Plat
 	volume := &core.Secret{ObjectMeta: meta.ObjectMeta{Name: SecretName, Namespace: site}, Type: core.SecretTypeOpaque, Data: map[string][]byte{ledgerKey: []byte("{}"), documentKey: []byte(`{"version":2,"grants":[]}`)}}
 	create(volume)
 	var blocked, fenced bool
-	rec := Reconciler{Resolver: r, Actor: actor, SecretUID: volume.UID, Template: template,
+	rec := Reconciler{Resolver: r, Actor: writer, Submitter: subject, SecretUID: volume.UID, Template: template,
 		Resolve: func(_ context.Context, p *approval.Plan, l lease.Lease) (Permit, error) {
 			if blocked && l.ClusterUID != "" {
 				return Permit{}, ErrGrant
@@ -317,12 +358,30 @@ func testPlatform(t *testing.T, api, other, actor client.Client, platform c.Plat
 	g.Expect(published.Objects).To(Equal(h.Objects))
 	g.Expect(published.ExternalID).To(HaveLen(64))
 	g.Expect(rec.CurrentPublication(ctx, string(ref0.UID), published.Revision)).To(BeTrue())
+	g.Expect(published.Until.After(time.Now().Add(5 * time.Minute))).To(BeTrue())
+	g.Expect(api.Get(ctx, client.ObjectKeyFromObject(volume), volume)).To(Succeed())
+	oldRV := volume.ResourceVersion
+	again, err := rec.Reconcile(ctx, ref0)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(again.Revision).To(Equal(published.Revision))
+	g.Expect(again.Until.Equal(published.Until)).To(BeTrue())
+	g.Expect(api.Get(ctx, client.ObjectKeyFromObject(volume), volume)).To(Succeed())
+	g.Expect(volume.ResourceVersion).To(Equal(oldRV))
 	p, err = r.Prepare(ctx, ref0)
 	g.Expect(err).NotTo(HaveOccurred())
 	l, err = mgr.Current(ctx, p)
 	g.Expect(err).NotTo(HaveOccurred())
 	p, err = r.ForSubmission(ctx, p, l.Approval())
 	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(p.Approvals.ValidUntil.After(time.Now().Add(time.Minute))).To(BeFalse())
+	g.Expect(p.PublicationUntil.Before(published.Until)).To(BeFalse())
+	stale := *p
+	stale.Approvals.ValidUntil = time.Now().Add(-time.Second)
+	g.Expect(rec.Resolver.CheckCurrent(ctx, &stale)).To(MatchError(approval.ErrExpired))
+	stale = *p
+	stale.PublicationUntil = time.Now().Add(-time.Second)
+	_, staleErr := rec.check(ctx, &stale, l)
+	g.Expect(staleErr).To(MatchError(ErrGrant))
 	// Legacy Submit has no protected dual UID journal and must still reject the gap.
 	_, err = d.Submit(ctx, actor, p.Request, p.Approvals, template, filepath.Join(t.TempDir(), "receipt"))
 	g.Expect(err).To(MatchError("name: NameConflict"))
@@ -341,6 +400,7 @@ func testPlatform(t *testing.T, api, other, actor client.Client, platform c.Plat
 	g.Expect(api.Update(ctx, obj)).To(Succeed())
 	replay, err := rec.Reconcile(ctx, ref0)
 	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(replay.Revision).To(Equal(published.Revision))
 	g.Expect(replay.Original).To(Equal(h.Original))
 	g.Expect(replay.Objects).To(Equal(h.Objects))
 	g.Expect(replay.Declaration).To(Equal(h.Declaration))
@@ -364,6 +424,23 @@ func testPlatform(t *testing.T, api, other, actor client.Client, platform c.Plat
 	blocked = false
 	_, err = rec.Reconcile(ctx, ref0)
 	g.Expect(err).To(MatchError(ErrGrant))
+	// A new authorization may resume until cancellation. Deleting the
+	// request stops live authorization but keeps the original read window.
+	login.Labels = map[string]string{revisionField: "3"}
+	g.Expect(api.Update(ctx, login)).To(Succeed())
+	resumed, err := rec.Reconcile(ctx, ref0)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(rec.CurrentPublication(ctx, string(ref0.UID), resumed.Revision)).To(BeTrue())
+	g.Expect(api.Delete(ctx, obj)).To(Succeed())
+	g.Expect(rec.CurrentPublication(ctx, string(ref0.UID), resumed.Revision)).To(BeFalse())
+	retiring, err := mgr.Retiring(ctx, ref0)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(retiring.ClusterUID).To(Equal(resumed.ClusterUID))
+	original, err := rec.ReadOriginal(ctx, ref0)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(original.Until.After(time.Now().Add(5 * time.Minute))).To(BeTrue())
+	g.Expect(original.Revision).To(Equal(resumed.Revision))
+	g.Expect(rec.Withdraw(ctx, ref0, resumed.Revision)).To(Succeed())
 	grant, err := rec.Resolve(ctx, p, l)
 	g.Expect(err).NotTo(HaveOccurred())
 	testMerge(t, rec, project(p, l, grant))

@@ -54,6 +54,8 @@ var (
 
 // Resolver uses an uncached reader, including during conflict retries.
 type Resolver struct {
+	// Catalog is required for the automated Gateway route. An error is final.
+	Catalog         func(context.Context, Target, cloud.CatalogQuery) error
 	Reader          client.Reader
 	Writer          client.Writer
 	SystemNamespace string
@@ -105,14 +107,17 @@ type LogReport struct {
 
 // Plan is an internal observation. Never copy the full plan into status.
 type Plan struct {
-	Target         Target
-	Generation     int64
-	Request        d.Request
-	Approvals      d.Approvals
-	Grant          webhook.SiteGrant
-	Report         LogReport
-	LogDigest      string
-	profileVersion string
+	Target     Target
+	Generation int64
+	Request    d.Request
+	Approvals  d.Approvals
+	Grant      webhook.SiteGrant
+	Report     LogReport
+	LogDigest  string
+	// PublicationUntil is the fixed upper bound of the independently
+	// approved evidence. It never authorizes an online operation.
+	PublicationUntil time.Time
+	profileVersion   string
 }
 
 func validDigest(value string) bool {
@@ -190,6 +195,12 @@ func (p *Plan) online(ctx context.Context, r *Resolver, f Profile) error {
 		ImageID: g.Policy.ImageID, NetworkID: g.Policy.NetworkID, Architecture: f.Artifact.BuildInput.Architecture, VirtualBytes: f.Artifact.BuildOutput.VirtualBytes,
 		Offerings: []string{f.ControlPlane.Offering, f.Workers.Offering}, Ranges: f.Network.Ranges,
 	}
+	if r.Catalog != nil {
+		if err := r.Catalog(ctx, p.Target, q); err != nil {
+			return ErrCatalog
+		}
+		return nil
+	}
 	open := zstack.OpenCatalog()
 	if q.Scope.Platform == c.ZSvirt {
 		open = zsvirt.OpenCatalog()
@@ -236,10 +247,16 @@ func (r *Resolver) Prepare(ctx context.Context, ref Target) (*Plan, error) {
 		return nil, err
 	}
 	until := g.Policy.ValidUntil.Time
-	for _, expiry := range []time.Time{f.ValidUntil, p.Report.ValidUntil, time.Now().Add(time.Minute)} {
+	for _, expiry := range []time.Time{f.ValidUntil, p.Report.ValidUntil} {
 		if expiry.Before(until) {
 			until = expiry
 		}
+	}
+	p.PublicationUntil = until
+	// Online preflight remains deliberately short. Its sliding deadline
+	// cannot participate in the stable identity of a mounted registration.
+	if online := time.Now().Add(time.Minute); online.Before(until) {
+		until = online
 	}
 	p.Request = d.Request{Namespace: obj.Namespace, Name: obj.Name, Platform: string(g.Identity.Platform), Project: g.Policy.Project, ConnectionSecret: g.Identity.Credential.Name,
 		KubernetesVersion: s.KubernetesVersion, NodeRelease: f.Catalog.Approval.Version,

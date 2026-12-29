@@ -465,3 +465,68 @@ func TestGatewayAsyncPower(t *testing.T) {
 		}
 	}
 }
+
+type recycleProbe struct {
+	c.Compute
+	c.Retirer
+	target c.RecycleTarget
+}
+
+func (p recycleProbe) InspectRetirement(context.Context, c.Binding) (c.RecycleTarget, c.Reason) {
+	return p.target, c.NoFailure
+}
+
+func TestRetirementReadback(t *testing.T) {
+	for _, kind := range []c.Platform{c.Cloud, c.ZSvirt} {
+		t.Run(string(kind), func(t *testing.T) {
+			a := startFixture(t, kind).auth
+			a.Target.Action, a.Target.ReadOf = ReadOriginal, RetireVM
+			a.Target.OperationID, a.Target.RootUUID = "retire-"+a.Target.Create.ID, id(42)
+			cmd := Command{Target: a.Target}
+			if !cmd.valid(a.Site) {
+				t.Fatal("invalid read scope")
+			}
+			p := permit(a, cmd)
+			v := c.RecycleTarget{Binding: a.Target.Create.Binding, State: c.InRecycleBin, RootVolumeUUID: a.Target.RootUUID, ImageID: p.ImageID}
+			check := func(target c.RecycleTarget, live func() bool) (Result, error) {
+				return perform(t.Context(), recycleProbe{target: target}, p, cmd, live)
+			}
+			current := func() bool { return true }
+			r, err := check(v, current)
+			if err != nil || r.Recycle == nil || *r.Recycle != v {
+				t.Fatal("original target lost")
+			}
+			job := a.Target
+			job.TaskID = id(41)
+			if r.recycleMatches(job) || (Result{Outcome: c.Completed}).recycleMatches(a.Target) {
+				t.Fatal("confused task completion and retirement evidence")
+			}
+			mixed := r
+			mixed.Instance = &c.Instance{Binding: v.Binding}
+			if mixed.recycleMatches(a.Target) {
+				t.Fatal("mixed VM and disk responses")
+			}
+			mixed = r
+			mixed.TaskID = job.TaskID
+			if mixed.recycleMatches(a.Target) {
+				t.Fatal("mixed task and disk responses")
+			}
+			for _, edit := range []func(*c.RecycleTarget){
+				func(x *c.RecycleTarget) { x.RootVolumeUUID = id(43) },
+				func(x *c.RecycleTarget) { x.ImageID = id(44) },
+				func(x *c.RecycleTarget) { x.Binding.MachineUID = "foreign" },
+				func(x *c.RecycleTarget) { x.State = c.ConfirmedRemoved },
+			} {
+				other := v
+				edit(&other)
+				if _, err = check(other, current); err == nil {
+					t.Fatal("unverified target returned")
+				}
+			}
+			calls := 0
+			if _, err = check(v, func() bool { calls++; return calls == 1 }); err == nil {
+				t.Fatal("published after revocation")
+			}
+		})
+	}
+}

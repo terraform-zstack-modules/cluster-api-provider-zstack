@@ -18,6 +18,7 @@ package zsvirt
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"net/http"
 
@@ -113,4 +114,23 @@ func (s *siteSession) GatewayJob(ctx context.Context, op c.Operation, id string)
 		return classifyPower(b, id, result.Event.String(), false)
 	}
 	return c.Unconfirmed(id, nil)
+}
+
+// GatewayDigest commits the exact SDK encoding without retaining user data.
+func (s *siteSession) GatewayDigest(raw []byte) [32]byte {
+	if len(raw) == 0 {
+		return [32]byte{}
+	}
+	tag, err := sdk.VMUserDataTag(raw)
+	if err != nil {
+		return [32]byte{}
+	}
+	return sha256.Sum256([]byte(tag))
+}
+
+func (s *siteSession) GatewayIssued(ctx context.Context, d vm.Delivery, expected [32]byte) string {
+	if d.Create.Check(s.scope, c.Create) != c.NoFailure || d.NetworkID != s.caps.NetworkID {
+		return ""
+	}
+	return s.cleanupBackend().IssuedTag(ctx, d, expected)
 }

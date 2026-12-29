@@ -45,3 +45,17 @@ JSON 字段区分大小写，拒绝重复字段、未知字段和超过 1 MiB �
 | 空表、无授权、无替换 | 仍须独立核对发布者隔离、租约、归属与资源消失，才可由管理端判定释放。 |
 
 站点状态不能直接生成 [18.3 Release](../../internal/automation/lease/store.go) 的授权证据。原记录要求新鲜的 NoOtherUsers 和 PublishersAbsent，Publisher 为空，Fenced 等于原绑定，ReservationRevision 一致，观测晚于绑定和删除，且原集群对象已不存在。不可由监听器自行签发。
+
+## 自动签发模式
+
+使用独立持久目录并准备同样的控制证书和客户端信任链。启动命令为 `site-listener projected "$DIR" < "$SOURCE_JSON"`。输入 [projectionSource](projected.go) 的 File、Control、Address、AccountUUID、FrontendID、ListenerID，由站点管理员固定控制地址及原前端身份。File 为只读的 listener.json 绝对路径，来自[独立签发器](../../internal/automation/orchestrator/issuer/README.md)的受保护投影。仅投递这一项，不传递平台凭据。使用原子替换的文件，避免固定到旧文件的 subPath 挂载。确保刷新延迟短于 FreshUntil 的剩余时长，超时将拒绝控制操作。
+
+首次启动等待唯一、有效且匹配站点身份的委托。重启使用持久状态，控制操作仍需新鲜投影。缺失、重复、过期或错绑的授权均不能修改成员。前端数据转发与控制授权分别恢复，回收前须核对已摘除原成员和独立的发布者隔离证据。
+
+## 独占前端与库存联动
+
+无人值守站点使用 `site-listener observed "$DIR" < "$CONFIG"`。仅在管理集群独立前端上以专属 ServiceAccount 运行一个副本，固定可接收真实预留地址的网络接口和持久卷。管理命名空间绑定 [address.yaml](../../config/automation/address.yaml)，批准的租户命名空间绑定 [address-tenant.yaml](../../config/automation/address-tenant.yaml)。不授予 Secret、申请更新、租约更新、IPAM 或平台权限。管理器、签发器和租户均不能修改这两个库存来源。
+
+1. 预置 [IPAM 和账本](../../docs/design/endpoint-lease.md)。`capz-address-inventory` 的 records.json 初值为 `{}`，只由本站点独立观测角色 CAS 更新。提供方在单独的 `capz-address-ownership` 中按 IPv4 写入 records.json，格式为 Observation。核实该项目的实际预留、网卡占用和外部发布者后，签收 noOtherUsers 和 publishersAbsent 为真，publisher 和 fenced 为空，填写独立 revision、对应 reservationRevision、observedAt 与 validUntil。此处核实范围为该专属监听器以外的使用者。过期前由独立来源重新核实，观测角色不能延长其时效。没有独占证明、版本错配或存在其他使用者时不能签收。
+2. 按 [observerConfig](observer.go) 固定 SystemNamespace、Namespace、Control、Frontend 和五个 UID。LedgerUID 对应租约，IPAMUID 对应预留，OwnershipUID 对应独立来源，InventoryUID 对应观测结果，PolicyUID 对应 capz-gateway-permits。准备与 serve 相同的控制证书。仅首次在核实为空且权限为 0700 的专属持久目录内创建 0600 文件 bootstrap.ready，内容为 InventoryUID 原文且无换行。首次绑定消耗此文件，不能通过重建文件或删除状态恢复。故障时隔离入口并从可信备份恢复。
+3. 进程成功绑定数据和控制端口后，每五秒直接读回独立证明、原委托、账本和签发器授权。每次只发布当前地址的观测，最多有效二十秒。首次签发成员委托后持久固定申请和双 UID。删除时核对原申请、终结器、集群对象均已消失、发布授权已撤销、在途转发已结束、成员和未决替换均已清空，持久禁止旧授权后才能按原绑定发布释放证据。只有账本已释放、独占证明和委托仍有效、新申请及双 UID 均不同并收到独立签发的新委托，才可在原独占前端上接管下一次交付。重新分派前端必须更换委托版本并重新审批。不能与 init、authorize 或 projected 共用目录。

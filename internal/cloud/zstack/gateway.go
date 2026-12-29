@@ -18,6 +18,7 @@ package zstack
 
 import (
 	"context"
+	"crypto/sha256"
 	"net/http"
 
 	c "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/contracts"
@@ -106,4 +107,20 @@ func (s *siteSession) GatewayJob(ctx context.Context, op c.Operation, id string)
 		return c.Unconfirmed(id, nil)
 	}
 	return c.NewReceipt(c.Completed, id, c.NoFailure)
+}
+
+// GatewayDigest commits the exact SDK encoding without retaining user data.
+func (s *siteSession) GatewayDigest(raw []byte) [32]byte {
+	if len(raw) == 0 {
+		return [32]byte{}
+	}
+	tag := userDataTag(c.NewBootstrap(raw))
+	return sha256.Sum256([]byte(tag))
+}
+
+func (s *siteSession) GatewayIssued(ctx context.Context, d vm.Delivery, expected [32]byte) string {
+	if d.Create.Check(s.scope, c.Create) != c.NoFailure || d.NetworkID != s.caps.NetworkID {
+		return ""
+	}
+	return s.cleanupBackend().IssuedTag(ctx, d, expected)
 }

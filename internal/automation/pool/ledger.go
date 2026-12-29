@@ -19,6 +19,7 @@ package pool
 import (
 	"context"
 	"encoding/json"
+	"slices"
 
 	core "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -95,4 +96,18 @@ func (r run) save(ctx context.Context, cm *core.ConfigMap, j record) error {
 		return ErrJournal
 	}
 	return nil
+}
+
+// PendingShrink reads the same protected claim that was persisted before
+// scale. It confers no authority over an arbitrary deleting Machine.
+func PendingShrink(ctx context.Context, api client.Reader, namespace string, uid types.UID, q Query, want int32, member Member) bool {
+	if api == nil || q.Target.UID == "" || q.PoolUID == "" || q.Generation < 1 || q.ResourceVersion == "" || want < 1 {
+		return false
+	}
+	op := run{ledger: ledger{reader: api, namespace: namespace, uid: uid}, owner: q.Subject, generation: q.Generation, want: want}
+	_, j, err := op.load(ctx)
+	if err != nil || j.Done || j.Generation != q.Generation || j.From <= j.To || j.Version == q.ResourceVersion {
+		return false
+	}
+	return slices.Contains(j.Original, member)
 }

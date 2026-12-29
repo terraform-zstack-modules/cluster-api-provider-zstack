@@ -303,3 +303,22 @@ func (m Manager) Release(ctx context.Context, ref approval.Target) error {
 		return true, nil
 	})
 }
+
+// HoldFor reads the complete protected ledger for the external listener.
+// A free address is distinguishable from missing, conflicting or corrupt data.
+func (m Manager) HoldFor(ctx context.Context, uid types.UID, f Frontend) (Lease, error) {
+	var b ledger
+	cm := m.read(ctx, LedgerName, &b)
+	if cm == nil || cm.UID != uid || !b.valid() || !f.valid() {
+		return Lease{}, ErrLedger
+	}
+	for _, l := range b.Holds {
+		if conflicts(l.Frontend, f) {
+			if l.Frontend != f {
+				return Lease{}, ErrOwner
+			}
+			return l, nil
+		}
+	}
+	return Lease{}, nil
+}

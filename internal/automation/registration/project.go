@@ -17,6 +17,10 @@ limitations under the License.
 package registration
 
 import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+
 	infra "github.com/terraform-zstack-modules/cluster-api-provider-zstack/api/v1alpha1"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/approval"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/lease"
@@ -34,12 +38,16 @@ func project(p *approval.Plan, l lease.Lease, auth Permit) reg.Projection {
 		Namespace: l.Namespace, ClusterName: l.Name, ClusterUID: string(l.ClusterUID), InfrastructureUID: string(l.InfrastructureUID),
 		ConnectionID: l.ConnectionID, Project: l.Project, AccountUUID: l.AccountUUID, Endpoint: l.Endpoint, Credential: l.ConnectionSecret,
 		CA: p.Grant.Identity.CA.Name, AllowInsecureHTTP: p.Grant.Identity.AllowInsecureHTTP, NetworkID: l.NetworkID, ImageID: a.ImageID,
-		ControlPlane: shape(r.ControlPlane), Worker: shape(r.Workers), ValidUntil: a.ValidUntil}
+		ControlPlane: shape(r.ControlPlane), Worker: shape(r.Workers), ValidUntil: p.PublicationUntil}
 	if auth.ValidUntil.Before(g.ValidUntil) {
 		g.ValidUntil = auth.ValidUntil
 	}
 	f := &g.Frontend
-	f.ID, f.Listener, f.Owner, f.Grant, f.Revision = l.FrontendID, l.ListenerID, l.Owner, auth.ApprovalID, l.ReservationRevision
+	// Pin the authorization version even when a rotated Secret keeps its
+	// name and expiration. A stale withdrawal must not remove its successor.
+	version, _ := json.Marshal([]any{auth.ApprovalID, auth.Binding})
+	f.Grant = fmt.Sprintf("%x", sha256.Sum256(version))
+	f.ID, f.Listener, f.Owner, f.Revision = l.FrontendID, l.ListenerID, l.Owner, l.ReservationRevision
 	f.Reserved, f.IPSAN, f.PassThrough = a.Endpoint.Reserved, l.Host, a.Endpoint.PassThrough
 	f.ExternalManagement, f.NodeReturnRoute, f.HealthRoute = true, a.Endpoint.RouteVerified, a.Endpoint.RouteVerified
 	b := &g.Reservation

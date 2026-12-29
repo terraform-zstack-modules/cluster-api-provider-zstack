@@ -135,6 +135,9 @@ func authenticate(ctx context.Context, api reviewer, g Grant, token string) (str
 // Channel belongs to a single workload cluster. Serve directly over TLS 1.3.
 // No credential, response or pending challenge is persisted.
 type Channel struct {
+	// Execute selects the protected workload API transport exclusively.
+	// HTTP clients cannot submit replies to a Kubernetes-exec channel.
+	Execute   WorkloadExec
 	SystemUID types.UID
 	pending   sync.Map
 }
@@ -164,6 +167,16 @@ func (ch *Channel) exchange(ctx context.Context, s Session) (Observation, error)
 	_, _ = rand.Read(nonce[:])
 	p := &pending{ctx: ctx, api: api, grant: g, answer: make(chan Observation, 1),
 		ch: wire.Challenge{Version: wire.Version, Nonce: hex.EncodeToString(nonce[:]), IssuedAt: time.Now().UTC(), ValidUntil: deadline.UTC()}}
+	if ch.Execute != nil {
+		// The RPC stays bounded by ctx. The original signed-in Pod is
+		// rechecked on both sides of the exchange. Its token expiry can
+		// only shorten the grant-bounded challenge before delivery.
+		p.ch.ValidUntil = p.ch.IssuedAt.Add(wire.MaxAge)
+		if g.ValidUntil.Before(p.ch.ValidUntil) {
+			p.ch.ValidUntil = g.ValidUntil.UTC()
+		}
+		return ch.direct(ctx, p)
+	}
 	key := string(g.Observer.UID)
 	if _, exists := ch.pending.LoadOrStore(key, p); exists {
 		return Observation{}, a.ErrBusy
@@ -187,6 +200,10 @@ func (ch *Channel) exchange(ctx context.Context, s Session) (Observation, error)
 // same live Pod-bound token. The response cannot supply any enrollment data.
 func (ch *Channel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	if ch.Execute != nil {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
 	key, ok := strings.CutPrefix(r.RequestURI, channelPath)
 	headers := r.Header.Values("Authorization")
 	poll := r.Method == http.MethodGet && r.ContentLength == 0
@@ -261,4 +278,80 @@ func (p *pending) accept(r *http.Request, token string, data []byte) ([]byte, in
 	p.done = true
 	p.answer <- out
 	return nil, http.StatusNoContent
+}
+
+// WorkloadExec allows only the two fixed operations in separately mounted
+// containers. Both are authenticated by the same pinned workload API.
+type WorkloadExec interface {
+	Projection(context.Context, ObserverPod) ([]byte, error)
+	Observe(context.Context, ObserverPod, []byte) ([]byte, error)
+}
+
+const deliveryMargin = 2 * time.Second
+
+func waitForObservation(ctx context.Context, observed, deadline time.Time) bool {
+	now := time.Now()
+	delay := observed.Sub(now)
+	if ctx.Err() != nil || !now.Before(deadline) || !observed.Before(deadline) || delay > deliveryMargin {
+		return false
+	}
+	if delay <= 0 {
+		return true
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(delay):
+		return time.Now().Before(deadline)
+	}
+}
+
+func (ch *Channel) direct(ctx context.Context, p *pending) (Observation, error) {
+	deny := func() (Observation, error) { return Observation{}, a.ErrGuest }
+	pod := p.grant.Observer
+	raw, err := ch.Execute.Projection(ctx, pod)
+	defer clear(raw)
+	if err != nil || len(raw) == 0 || len(raw) > 8192 {
+		return deny()
+	}
+	id, expiry, ok := authenticate(ctx, p.api, p.grant, string(raw))
+	if !ok {
+		return deny()
+	}
+	if expiry.Before(p.ch.ValidUntil) {
+		p.ch.ValidUntil = expiry.UTC()
+	}
+	b, err := json.Marshal(p.ch)
+	if err != nil {
+		return deny()
+	}
+	// Allow normal delivery jitter without accepting a future observation.
+	select {
+	case <-ctx.Done():
+		return deny()
+	case <-time.After(deliveryMargin):
+	}
+	if !time.Now().Before(p.ch.ValidUntil) {
+		return deny()
+	}
+	answer, err := ch.Execute.Observe(ctx, pod, b)
+	defer clear(answer)
+	if err != nil || len(answer) > wire.MaxBytes {
+		return deny()
+	}
+	r, err := wire.ParseResponse(answer)
+	if err != nil || r.Nonce != p.ch.Nonce || r.BootID != p.grant.Target.Subject.BootID || !waitForObservation(ctx, r.ObservedAt, p.ch.ValidUntil) {
+		return deny()
+	}
+	next, end, ok := authenticate(ctx, p.api, p.grant, string(raw))
+	if !ok || id != next || end != expiry {
+		return deny()
+	}
+	return observation(ctx, p.grant.Target.Subject, p.ch, answer, p.ch.ValidUntil)
+}
+
+// FreshLease checks liveness on the same terms for evidence issuance and
+// subsequent readbacks. It does not establish ownership or grant authority.
+func FreshLease(ctx context.Context, r client.Reader, n *core.Node) bool {
+	return r != nil && n != nil && n.UID != "" && n.Name != "" && n.DeletionTimestamp == nil && fresh(ctx, r, n)
 }

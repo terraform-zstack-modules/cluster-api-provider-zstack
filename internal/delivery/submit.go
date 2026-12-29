@@ -104,10 +104,30 @@ type plan struct {
 	managed               *Journal
 }
 
+// Submitter pins the dedicated tenant service account used only by the
+// managed path. The original user remains the owner of all seven objects.
+type Submitter struct{ Name, UID string }
+
+func (p *plan) authorizedActor(user auth.UserInfo) bool {
+	a := p.approval
+	if user.Username == "" || user.Username == "system:anonymous" {
+		return false
+	}
+	if p.managed != nil && p.managed.Submitter != (Submitter{}) {
+		actor := p.managed.Submitter
+		return actor.Name != "" && len(validation.IsDNS1123Subdomain(actor.Name)) == 0 && actor.UID != "" &&
+			user.Username == "system:serviceaccount:"+p.req.Namespace+":"+actor.Name && user.UID == actor.UID &&
+			a.Principal != "" && !strings.HasPrefix(a.Principal, "system:") && a.PrincipalUID != "" && a.PrincipalUID != actor.UID
+	}
+	return a.Principal == user.Username && (a.PrincipalUID == "" || a.PrincipalUID == user.UID) &&
+		(!strings.HasPrefix(user.Username, "system:serviceaccount:") || a.PrincipalUID != "")
+}
+
 // Journal belongs to one protected request UID. Checkpoint must merge only
 // identical declaration/UIDs, and revalidate authorization before persisting.
 // Once bound, SubmitManaged only reads the existing seven-object graph.
 type Journal struct {
+	Submitter           Submitter
 	Original            Request
 	Declaration         string
 	Objects             map[string]types.UID
@@ -187,12 +207,13 @@ func (p *plan) authorize(ctx context.Context) error {
 		return denied
 	}
 	user := review.Status.UserInfo
-	if user.Username == "" || user.Username == "system:anonymous" || a.Principal != user.Username ||
-		a.PrincipalUID != "" && a.PrincipalUID != user.UID ||
-		strings.HasPrefix(user.Username, "system:serviceaccount:") && a.PrincipalUID == "" {
+	if !p.authorizedActor(user) {
 		return denied
 	}
 	p.principal = fingerprint([]string{user.Username, user.UID})
+	if p.managed != nil && p.managed.Submitter != (Submitter{}) {
+		p.principal = fingerprint([]string{a.Principal, a.PrincipalUID, user.Username, user.UID})
+	}
 	groups := map[string][]string{
 		capiGroup:                     {"clusters", "machinedeployments"},
 		"infrastructure." + capiGroup: {"zstackclusters", "zstackmachinetemplates"},

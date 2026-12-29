@@ -355,3 +355,19 @@ func (ch channel) Isolate(ctx context.Context, d vm.Delivery) error {
 	}
 	return adapter.Isolate(ctx, d)
 }
+
+// BindCleanup attaches an additional live authorization check for managed
+// machines only. The legacy collector retains its original trust boundary.
+func (s Store) BindCleanup(ctx context.Context, confirm ConfirmCleanup) (context.Context, error) {
+	g, err := s.current(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if g.Evidence.LogScope != CAPZLogs {
+		return ctx, nil
+	}
+	if confirm == nil {
+		return nil, identity.ErrAccessDenied
+	}
+	return WithCleanupCheck(ctx, confirm), nil
+}

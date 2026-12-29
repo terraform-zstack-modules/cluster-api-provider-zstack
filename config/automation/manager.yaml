@@ -1,0 +1,49 @@
+# Apply only in the protected manager namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: capz-request-ledgers
+rules:
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["get"]
+- apiGroups: [""]
+  resources: ["configmaps"]
+  resourceNames: ["capz-address-leases", "capz-node-quotas", "capz-resizes", "capz-maintenance"]
+  verbs: ["update"]
+- apiGroups: [""]
+  resources: ["secrets"]
+  resourceNames: ["capz-registration", "capz-cleanup"]
+  verbs: ["update"]
+- apiGroups: [""]
+  resources: ["configmaps"]
+  resourceNames: ["capz-cancellation"]
+  verbs: ["patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: capz-issuer-policy
+rules:
+- apiGroups: [""]
+  resources: ["configmaps"]
+  resourceNames: ["capz-gateway-permits"]
+  verbs: ["get", "patch"]
+- apiGroups: [""]
+  resources: ["secrets"]
+  resourceNames: ["capz-registration"]
+  verbs: ["get"]
+- apiGroups: [""]
+  resources: ["configmaps"]
+  resourceNames: ["capz-member-evidence", "capz-address-leases", "capz-site-enrollment", "capz-guest-evidence"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: capz-gateway-member-observer
+rules:
+- apiGroups: [""]
+  resources: ["configmaps"]
+  resourceNames: ["capz-member-evidence"]
+  verbs: ["get", "patch"]

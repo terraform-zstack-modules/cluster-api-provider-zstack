@@ -1,0 +1,81 @@
+# Apply only in an approved tenant namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: capz-issuer-reader
+rules:
+- apiGroups: ["infrastructure.cluster.x-k8s.io"]
+  resources: ["zstackclusterrequests", "zstackmachines"]
+  verbs: ["get", "list"]
+- apiGroups: ["infrastructure.cluster.x-k8s.io"]
+  resources: ["zstackclusters"]
+  verbs: ["get"]
+- apiGroups: ["cluster.x-k8s.io"]
+  resources: ["clusters", "machines", "machinesets"]
+  verbs: ["get"]
+- apiGroups: ["bootstrap.cluster.x-k8s.io"]
+  resources: ["kubeadmconfigs"]
+  verbs: ["get"]
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: capz-request-retirement
+rules:
+- apiGroups: ["cluster.x-k8s.io"]
+  resources: ["machines"]
+  verbs: ["patch"]
+- apiGroups: ["cluster.x-k8s.io"]
+  resources: ["clusters", "machinedeployments"]
+  verbs: ["get", "delete"]
+- apiGroups: ["cluster.x-k8s.io"]
+  resources: ["machinesets", "machinedeployments"]
+  verbs: ["get", "list"]
+- apiGroups: ["bootstrap.cluster.x-k8s.io"]
+  resources: ["kubeadmconfigtemplates"]
+  verbs: ["get", "delete"]
+- apiGroups: ["infrastructure.cluster.x-k8s.io"]
+  resources: ["zstackclusters", "zstackmachinetemplates"]
+  verbs: ["get", "delete"]
+- apiGroups: ["controlplane.cluster.x-k8s.io"]
+  resources: ["kubeadmcontrolplanes"]
+  verbs: ["list", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: capz-worker-scaler
+rules:
+- apiGroups: ["cluster.x-k8s.io"]
+  resources: ["clusters", "machinedeployments"]
+  verbs: ["get"]
+- apiGroups: ["cluster.x-k8s.io"]
+  resources: ["machines", "machinesets"]
+  verbs: ["list"]
+- apiGroups: ["cluster.x-k8s.io"]
+  resources: ["machinedeployments/scale"]
+  verbs: ["update"]
+- apiGroups: ["infrastructure.cluster.x-k8s.io"]
+  resources: ["zstackclusters"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: capz-registered-submitter
+rules:
+- apiGroups: ["cluster.x-k8s.io"]
+  resources: ["clusters", "machinedeployments"]
+  verbs: ["get", "create"]
+- apiGroups: ["infrastructure.cluster.x-k8s.io"]
+  resources: ["zstackclusters", "zstackmachinetemplates"]
+  verbs: ["get", "create"]
+- apiGroups: ["controlplane.cluster.x-k8s.io"]
+  resources: ["kubeadmcontrolplanes"]
+  verbs: ["get", "create"]
+- apiGroups: ["bootstrap.cluster.x-k8s.io"]
+  resources: ["kubeadmconfigtemplates"]
+  verbs: ["get", "create"]

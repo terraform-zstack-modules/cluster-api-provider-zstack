@@ -98,17 +98,25 @@ func (r Reader) observe(ctx context.Context, owner *clusterv1.Cluster, infra *in
 }
 
 func (r Reader) live(ctx context.Context, original, current client.Object) bool {
+	return r.sameObject(ctx, original, current, false)
+}
+
+func (r Reader) sameObject(ctx context.Context, original, current client.Object, retiring bool) bool {
 	key := client.ObjectKeyFromObject(original)
 	if original.GetUID() == "" || r.Management.Get(ctx, key, current) != nil {
 		return false
 	}
-	return client.ObjectKeyFromObject(current) == key && original.GetUID() == current.GetUID() && active(current)
+	return client.ObjectKeyFromObject(current) == key && original.GetUID() == current.GetUID() && readable(current, retiring)
 }
 
 func active(obj client.Object) bool {
+	return readable(obj, false)
+}
+
+func readable(obj client.Object, retiring bool) bool {
 	_, paused := obj.GetAnnotations()[clusterv1.PausedAnnotation]
 	_, managed := obj.GetAnnotations()[clusterv1.ManagedByAnnotation]
-	return obj.GetUID() != "" && obj.GetDeletionTimestamp() == nil && !paused && !managed
+	return obj.GetUID() != "" && (retiring || obj.GetDeletionTimestamp() == nil) && !paused && !managed
 }
 
 func linked(owner *clusterv1.Cluster, infra *infrav1.ZStackCluster) bool {
@@ -145,13 +153,17 @@ func (r Reader) credentials(ctx context.Context, owner *clusterv1.Cluster) ([]by
 	return r.pinnedCredentials(ctx, owner, nil)
 }
 func (r Reader) pinnedCredentials(ctx context.Context, owner *clusterv1.Cluster, pin *AccessPin) ([]byte, error) {
+	return r.credentialsFor(ctx, owner, pin, false)
+}
+
+func (r Reader) credentialsFor(ctx context.Context, owner *clusterv1.Cluster, pin *AccessPin, retiring bool) ([]byte, error) {
 	ref := owner.Spec.ControlPlaneRef
 	if ref.APIGroup != kcpv1.GroupVersion.Group || ref.Kind != kcpKind || ref.Name == "" {
 		return nil, ErrUnavailable
 	}
 	key := client.ObjectKey{Namespace: owner.Namespace, Name: ref.Name}
 	var kcp kcpv1.KubeadmControlPlane
-	if r.Management.Get(ctx, key, &kcp) != nil || key != client.ObjectKeyFromObject(&kcp) || !active(&kcp) || !owned(&kcp, owner) ||
+	if r.Management.Get(ctx, key, &kcp) != nil || key != client.ObjectKeyFromObject(&kcp) || !readable(&kcp, retiring) || !owned(&kcp, owner) ||
 		kcp.Labels[clusterv1.ClusterNameLabel] != owner.Name || (pin != nil && pin.KCPUID != kcp.UID) {
 		return nil, ErrUnavailable
 	}

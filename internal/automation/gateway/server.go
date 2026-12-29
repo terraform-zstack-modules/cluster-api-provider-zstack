@@ -43,6 +43,7 @@ const inflight = "platform-session"
 // Permit is supplied by an independent, live policy source at the site.
 // The caller cannot choose a different payload or refresh an active lease.
 type Permit struct {
+	MachineInfrastructureUID, PoolUID string
 	Authorization
 	PayloadSHA256      string
 	NetworkID, ImageID string

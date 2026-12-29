@@ -57,10 +57,11 @@ type Target struct {
 // Grant is read atomically from protected state by the site issuer. Revision
 // changes on reattachment, revocation, boot change or credential rotation.
 type Grant struct {
-	Target    Target
-	Mode      Mode
-	Operation c.Operation
-	Receipt   c.Receipt
+	RetiringWorker bool
+	Target         Target
+	Mode           Mode
+	Operation      c.Operation
+	Receipt        c.Receipt
 	// OriginalTaskID comes from the immutable original submission, never the presented receipt.
 	OriginalTaskID                                   string
 	Revision                                         string
@@ -165,13 +166,15 @@ func validID(s string) bool {
 	return len(s) == 32 && err == nil && strings.ToLower(s) == s && strings.Trim(s, "0") != ""
 }
 
+const gatewayAccess = "Gateway"
+
 func (g Grant) valid(t Target, m Mode) bool {
 	s := t.Subject
 	d := s.Delivery
 	scope := d.Create.Binding.Scope
-	if g.Target != t || g.Mode != m || g.SystemUID == "" || strings.TrimSpace(g.Revision) == "" || !time.Now().Before(g.ValidUntil) ||
+	if g.RetiringWorker && (m != Registered || g.Access != gatewayAccess) || g.Target != t || g.Mode != m || g.SystemUID == "" || strings.TrimSpace(g.Revision) == "" || !time.Now().Before(g.ValidUntil) ||
 		g.Operation != d.Create || !hostverify.Completed(g.Operation, g.Receipt) || g.OriginalTaskID != g.Receipt.TaskID() || !d.Version.Valid() || !g.FullRead || g.ConnectionSecret == "" ||
-		(g.Access != "Gateway" && (scope.Platform != c.Cloud || g.Access != "Native")) || s.MachineInfrastructureUID == "" ||
+		(g.Access != gatewayAccess && (scope.Platform != c.Cloud || g.Access != "Native")) || s.MachineInfrastructureUID == "" ||
 		!validID(s.Account) || !validID(s.TagUUID) || s.TagUUID == d.Create.ID || s.TagUUID == d.Create.Binding.VMUUID ||
 		!validID(d.NetworkID) || !validID(d.ImageID) || !validID(d.Create.Binding.VMUUID) {
 		return false

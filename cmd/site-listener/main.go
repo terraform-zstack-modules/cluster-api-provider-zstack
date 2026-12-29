@@ -76,7 +76,11 @@ func run(command string, d directory, input io.Reader) error {
 		}
 		return json.NewEncoder(os.Stdout).Encode(current.summary())
 	case "serve":
-		return serve(d)
+		return serve(d, nil)
+	case "observed":
+		return runObserved(d, input)
+	case "projected":
+		return runProjected(d, input)
 	default:
 		return errRejected
 	}
@@ -98,26 +102,31 @@ func controlTLS(d directory) (*tls.Config, error) {
 }
 
 type server struct {
-	dir directory
-	pin site
+	source   *projectionSource
+	dir      directory
+	pin      site
+	observer *observer
 }
 
-func serve(d directory) error {
+func serve(d directory, source *projectionSource) error {
 	state, err := d.inspect(site{})
 	if err != nil {
 		return errRejected
 	}
-	s := server{dir: d, pin: state.Site}
-	cfg, err := controlTLS(d)
+	s := server{dir: d, pin: state.Site, source: source}
+	return s.listen(state.Site.Target.Address, state.Site.Control)
+}
+func (s server) listen(address, controlAddress string) error {
+	cfg, err := controlTLS(s.dir)
 	if err != nil {
 		return errRejected
 	}
-	frontend, err := net.Listen("tcp4", s.pin.Target.Address+port)
+	frontend, err := net.Listen("tcp4", address+port)
 	if err != nil {
 		return errRejected
 	}
 	defer func() { _ = frontend.Close() }()
-	control, err := tls.Listen("tcp4", s.pin.Control, cfg)
+	control, err := tls.Listen("tcp4", controlAddress, cfg)
 	if err != nil {
 		return errRejected
 	}
@@ -126,6 +135,11 @@ func serve(d directory) error {
 		IdleTimeout: 5 * time.Second, MaxHeaderBytes: 8192, ErrorLog: log.New(io.Discard, "", 0)}
 	api.SetKeepAlivesEnabled(false)
 	defer func() { _ = api.Close() }()
+	if s.observer != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go s.observer.poll(ctx, s.dir)
+	}
 	done := make(chan error, 2)
 	go func() { done <- api.Serve(control) }()
 	go func() { done <- s.route(frontend) }()
@@ -187,7 +201,11 @@ func (s server) execute(ctx context.Context, p policy, q auto.Request) (auto.Rep
 	var out auto.Reply
 	reason := c.NoFailure
 	err := s.dir.transaction(false, func(st *state) (bool, error) {
-		if !reflect.DeepEqual(s.pin, st.Site) {
+		if st.Fenced || s.observer == nil && !reflect.DeepEqual(s.pin, st.Site) ||
+			s.observer != nil && (!s.observer.current(ctx, st.Site, p) || !accept(st, p)) {
+			return false, errRejected
+		}
+		if s.source != nil && !s.source.authorize(st, p) {
 			return false, errRejected
 		}
 		store := tx{st, p}
@@ -209,6 +227,13 @@ func (s server) execute(ctx context.Context, p policy, q auto.Request) (auto.Rep
 		current := st.Grants[g.GrantID].Policy.Delegation
 		out = auto.Reply{Nonce: q.Nonce, Current: current, Snapshot: rec.Snapshot,
 			Added: &rec.Added, Removed: &rec.Removed}
+		if s.observer != nil && q.Change != nil {
+			before := st.canCommit
+			st.canCommit = func() bool { return before != nil && before() && s.observer.current(ctx, st.Site, p) }
+		} else if s.source != nil && q.Change != nil {
+			before := st.canCommit
+			st.canCommit = func() bool { return before != nil && before() && s.source.matches(st.Site, p) }
+		}
 		return q.Change != nil, nil
 	})
 	switch {
@@ -245,10 +270,15 @@ func (s server) route(front net.Listener) error {
 // compares revisions before retiring the old backend. Never replay bytes.
 func (s server) proxy(in net.Conn) {
 	defer func() { _ = in.Close() }()
+	if s.observer != nil {
+		s.observer.streams.Add(1)
+		defer s.observer.streams.Add(-1)
+	}
 	st, err := s.dir.inspect(s.pin)
-	if err != nil || len(st.Members) == 0 {
+	if err != nil || st.Fenced || len(st.Members) == 0 || s.observer != nil && !s.observer.local(st.Site) {
 		return
 	}
+	s.pin = st.Site
 	members := st.Members
 	var candidate cloud.Member
 	var pending string

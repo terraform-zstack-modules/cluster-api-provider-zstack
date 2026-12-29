@@ -104,6 +104,9 @@ func cleanupCondition(obj *infrav1.ZStackMachine, reason string) metav1.Conditio
 
 func (r *ZStackMachineReconciler) cleanupStatus(ctx context.Context, obj *infrav1.ZStackMachine, reason string) error {
 	cond := cleanupCondition(obj, reason)
+	if reason == vm.CleanupConfirmed {
+		cond.Message = cleanupDigest(ctx)
+	}
 	before := obj.DeepCopy()
 	if !meta.SetStatusCondition(&obj.Status.Conditions, cond) {
 		return nil

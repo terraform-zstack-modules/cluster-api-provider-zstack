@@ -32,6 +32,7 @@ import (
 type Action string
 
 const (
+	ResolveMember  Action = "ResolveMember" // ReadOf only.
 	ResolveCatalog Action = "ResolveCatalog"
 	CreateVM       Action = "CreateVM"
 	ReadOriginal   Action = "ReadOriginal"
@@ -127,6 +128,9 @@ func (t Target) actionValid() bool {
 	if t.Action == ReadOriginal {
 		if t.ReadOf == "" || t.ReadOf == ReadOriginal || t.ReadOf == ResolveCatalog || t.TaskID != "" && !valid(compact, t.TaskID) {
 			return false
+		}
+		if t.ReadOf == ResolveMember {
+			return t.TagUUID == "" && t.RootUUID == "" && t.OperationID == t.Create.ID && (t.Create.Binding.Scope.Platform != c.ZSvirt || t.TaskID == "" || t.TaskID == t.Create.ID)
 		}
 		t.Action, t.ReadOf, t.TaskID = t.ReadOf, "", ""
 		return t.actionValid()

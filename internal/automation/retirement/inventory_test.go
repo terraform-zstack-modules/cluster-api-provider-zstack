@@ -130,6 +130,7 @@ func safe(m Machine) Machine {
 	f.Guest.Ref = f.Grant.Ref
 	f.Guest.NodeUID = s.NodeUID
 	f.Guest.ValidUntil = time.Now().Add(time.Minute)
+	f.Grant.ValidUntil = f.Guest.ValidUntil
 	f.Guest.PlatformChannel = wire.Absent
 	f.Guest.OriginalChannel = wire.Absent
 	f.Guest.Isolated = true
@@ -188,6 +189,24 @@ func TestCancellation(t *testing.T) {
 	step(Delete)
 	step(Recycle)
 	g.Expect(a.writes[:6]).To(Equal([]Phase{Drain, Detach, Isolate, Revoke, Collect, Collect}))
+}
+
+func TestHandoffMargin(t *testing.T) {
+	a, r := fixture(t)
+	m := safe(a.Machines[operation])
+	if !HandoffReady(m.Evidence, a.ValidUntil) || HandoffReady(m.Evidence, time.Now().Add(time.Second)) {
+		t.Fatal("window")
+	}
+	m.Evidence.Guest.ValidUntil = time.Now().Add(time.Second)
+	a.Machines[operation] = m
+	phase, err := r.Reconcile(t.Context(), a.Target)
+	if err != nil || phase != Collect || len(a.writes) != 1 || a.writes[0] != Collect {
+		t.Fatal("near expiry did not recollect")
+	}
+	var cluster capi.Cluster
+	if r.API.Get(t.Context(), a.Target.Key, &cluster) != nil || cluster.DeletionTimestamp != nil {
+		t.Fatal("started deletion")
+	}
 }
 
 func TestRevocation(t *testing.T) {
