@@ -35,10 +35,10 @@ const rangeQueryAPI = "org.zstack.header.network.l3.APIQueryIpRangeMsg"
 // of an external listener is not evidence of DHCP or metadata delivery.
 type endpointL3 struct {
 	networkRow
-	Type, Category     string
-	IPVersion          int
-	System, EnableIPAM *bool
-	IPRanges           []endpointRange
+	Type, Category string
+	IPVersion      int
+	EnableIPAM     *bool
+	IPRanges       []endpointRange
 }
 
 type endpointRange struct {

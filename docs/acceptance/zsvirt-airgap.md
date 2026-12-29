@@ -13,3 +13,9 @@ go test -count=1 -v -run '^TestZSvirtAirgapEvidence$' ./test/e2e/zsvirt
 ```
 
 同时提供 Cloud 的三个环境变量可生成[双端对照报告](platform-support-matrix.md)。仅提供 ZSvirt 时，Cloud 显示未验证。仅运行 `TestSeparateConclusions` 可验证合成样例的隔离规则。跳过、缺失专项、合成结果或尚未签收的延迟指标均不能作为现场通过依据。
+
+## 原生端口组的独立检查
+
+用 `zsvirt-cli get port-groups` 确认目标交换机与子端口组，再按子组 UUID 查询 `zsvirt-cli get l3-networks -q uuid=<子组UUID>`。仅凭名称、Private 或 Enabled 无法判断能否给普通 VM 使用。系统网络会导致建机返回 `SYS.1006`，也不允许用户 VM 挂载。CAPZ 在 `system` 为 true、缺失或为 null 时拒绝网络授权。
+
+单独验证时使用 `--port-group` 指定非系统业务组。核对 VM 运行状态、默认网络和 NIC 对应的端口组、交换机及二层网络。共享同一个二层网络并不会继承其他三层网络的地址池。业务端口组建机成功不能替代上述三轮验收，也不能证明 DHCP、UserData 或公网可达。清理临时组前先检查 NIC 占用，按资源 UUID 读回解挂结果，保留既有网络。

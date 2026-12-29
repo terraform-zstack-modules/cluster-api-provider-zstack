@@ -85,7 +85,7 @@ func newFixture() *fixture {
 		profile: Profile{Scope: scope, AccountUUID: accountID, NetworkID: networkID,
 			APIs: map[c.Permission][]string{}, MaxBootstrapBytes: 64, ProtectedBindings: true},
 		permission: map[string]string{},
-		network: fmt.Sprintf(`{"inventories":[{"uuid":%q,"state":"Enabled","createDate":"Jan 2, 2025 3:04:05 PM","networkServices":[
+		network: fmt.Sprintf(`{"inventories":[{"uuid":%q,"state":"Enabled","system":false,"createDate":"Jan 2, 2025 3:04:05 PM","networkServices":[
    {"l3NetworkUuid":%q,"networkServiceProviderUuid":"provider","networkServiceType":"DHCP"},
    {"l3NetworkUuid":%q,"networkServiceProviderUuid":"provider","networkServiceType":"Userdata"}]}]}`, networkID, networkID, networkID),
 	}
@@ -260,6 +260,9 @@ func TestUnknownOrDeniedBlocksDispatch(t *testing.T) {
 		{"unmapped", func(f *fixture) { delete(f.profile.APIs, c.ScopeRead) }, identity.ErrPermissionUnknown},
 		{"network", func(f *fixture) { f.network = `{"inventories":[]}` }, identity.ErrProjectMismatch},
 		{"disabled", func(f *fixture) { f.network = strings.Replace(f.network, "Enabled", "Disabled", 1) }, identity.ErrNetworkUnsupported},
+		{"system network", func(f *fixture) { f.network = strings.Replace(f.network, `"system":false`, `"system":true`, 1) }, identity.ErrNetworkUnsupported},
+		{"missing system", func(f *fixture) { f.network = strings.Replace(f.network, `"system":false,`, "", 1) }, identity.ErrNetworkUnsupported},
+		{"null system", func(f *fixture) { f.network = strings.Replace(f.network, `"system":false`, `"system":null`, 1) }, identity.ErrNetworkUnsupported},
 		{"missing userdata", func(f *fixture) { f.network = strings.Replace(f.network, "Userdata", "DNS", 1) }, identity.ErrBootstrapBlocked},
 		{"bootstrap", func(f *fixture) { f.profile.MaxBootstrapBytes = 0 }, identity.ErrBootstrapBlocked},
 		{"denied", func(f *fixture) { f.permission["synthetic.vm.retire"] = "Deny" }, identity.ErrPermissionDenied},
