@@ -1,0 +1,77 @@
+# Replace the four namespaces and approved-policy. Only the dedicated
+# revoker uses these roles. Never bind any of these to the provider.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  namespace: capz-protected
+  name: capz-initial-revoker
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  namespace: capz-protected
+  name: capz-revoker-site
+rules:
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["get"]
+  resourceNames: ["capz-site-enrollment", "capz-member-evidence", "capz-address-leases", "capz-maintenance"]
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["get"]
+  resourceNames: ["capz-registration"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  namespace: team-a
+  name: capz-revoker-subject
+rules:
+- apiGroups: [infrastructure.cluster.x-k8s.io]
+  resources: [zstackclusterrequests]
+  verbs: [get, list]
+- apiGroups: [infrastructure.cluster.x-k8s.io]
+  resources: [zstackclusters, zstackmachines]
+  verbs: [get]
+- apiGroups: [cluster.x-k8s.io]
+  resources: [clusters, machinesets, machinedeployments]
+  verbs: [get]
+- apiGroups: [cluster.x-k8s.io]
+  resources: [machines]
+  verbs: [list]
+- apiGroups: [controlplane.cluster.x-k8s.io]
+  resources: [kubeadmcontrolplanes]
+  verbs: [get]
+- apiGroups: [""]
+  resources: [secrets]
+  verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  namespace: capz-probe
+  name: capz-revoker-probe
+rules:
+- apiGroups: [""]
+  resources: [configmaps]
+  verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  namespace: capz-revocation
+  name: capz-revoker-journal
+rules:
+- apiGroups: [""]
+  resources: [configmaps]
+  verbs: [get, create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: capz-revoker-policy
+rules:
+- apiGroups: [infrastructure.cluster.x-k8s.io]
+  resources: [zstackresourcepolicies]
+  resourceNames: [approved-policy]
+  verbs: [get]
