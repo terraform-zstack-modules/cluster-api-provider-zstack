@@ -20,10 +20,12 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -40,15 +42,19 @@ func health(roots *x509.CertPool, cert tls.Certificate, dial func(context.Contex
 	return func(ctx context.Context, t Target, address string) c.Reason {
 		front, _ := netip.ParseAddr(t.Address)
 		ip, _ := netip.ParseAddr(address)
-		if !front.Is4() || !ip.Is4() || t.Port != 6443 || roots == nil || len(cert.Certificate) == 0 || cert.PrivateKey == nil {
+		id := Identity{Roots: roots, Certificate: cert}
+		if !front.Is4() || !ip.Is4() || t.Port != 6443 || !id.Valid() {
 			return c.InvalidRequest
 		}
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{cert},
-			MinVersion: tls.VersionTLS12, ServerName: t.Address}, DisableKeepAlives: true,
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return dial(ctx, "tcp", net.JoinHostPort(address, "6443"))
+		tr := &http.Transport{DisableKeepAlives: true, DisableCompression: true,
+			DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+				raw, err := dial(ctx, "tcp", net.JoinHostPort(address, "6443"))
+				if err != nil {
+					return nil, err
+				}
+				return id.Handshake(ctx, raw, t.Address, tls.VersionTLS12)
 			}}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+t.Address+":6443/readyz", nil)
 		if err != nil {
@@ -63,6 +69,66 @@ func health(roots *x509.CertPool, cert tls.Certificate, dial func(context.Contex
 		if err != nil || len(data) > 64 || resp.StatusCode != http.StatusOK || strings.TrimSpace(string(data)) != "ok" {
 			return c.InvalidResponse
 		}
+		if !id.Valid() {
+			return c.PermissionDenied
+		}
 		return c.NoFailure
 	}
+}
+
+// Identity is a single pinned client credential and a dedicated trust bundle.
+type Identity struct {
+	Roots       *x509.CertPool  `json:"-"`
+	Certificate tls.Certificate `json:"-"`
+}
+
+func (Identity) String() string   { return "[redacted]" }
+func (Identity) GoString() string { return "[redacted]" }
+
+func (id Identity) Valid() bool {
+	return id.clientLeaf() != nil
+}
+
+// A peer may request a certificate without verifying its purpose or lifetime.
+// Check the DER sent on the wire, not a caller-provided Leaf cache.
+func (id Identity) clientLeaf() *x509.Certificate {
+	if id.Roots == nil || len(id.Certificate.Certificate) == 0 || id.Certificate.PrivateKey == nil {
+		return nil
+	}
+	leaf, err := x509.ParseCertificate(id.Certificate.Certificate[0])
+	now := time.Now()
+	if err != nil || leaf.IsCA || now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) ||
+		!slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageClientAuth) ||
+		leaf.KeyUsage != 0 && leaf.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
+		return nil
+	}
+	return leaf
+}
+
+// Handshake requires the peer to request our certificate before allowing
+// HTTP traffic. Server-side authorization must still be verified separately.
+func (id Identity) Handshake(ctx context.Context, raw net.Conn, name string, minVersion uint16) (net.Conn, error) {
+	id.Certificate.Leaf = id.clientLeaf()
+	if id.Certificate.Leaf == nil || name == "" || minVersion < tls.VersionTLS12 {
+		_ = raw.Close()
+		return nil, errors.New("invalid endpoint identity")
+	}
+	requested := false
+	conn := tls.Client(raw, &tls.Config{MinVersion: minVersion, RootCAs: id.Roots, ServerName: name,
+		GetClientCertificate: func(info *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			if err := info.SupportsCertificate(&id.Certificate); err != nil {
+				return nil, err
+			}
+			requested = true
+			return &id.Certificate, nil
+		}})
+	if err := conn.HandshakeContext(ctx); err != nil {
+		_ = raw.Close()
+		return nil, err
+	}
+	if !requested || !time.Now().Before(id.Certificate.Leaf.NotAfter) {
+		_ = raw.Close()
+		return nil, errors.New("client certificate not requested or expired")
+	}
+	return conn, nil
 }
