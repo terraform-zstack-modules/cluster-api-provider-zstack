@@ -18,13 +18,18 @@ package zsvirt
 
 import (
 	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	c "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/contracts"
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/network"
 )
 
 type testListener struct {
@@ -227,4 +232,75 @@ func TestZSvirtReadOnlyEndpoint(t *testing.T) {
 			t.Fatal("read-only accepted stopped backend")
 		}
 	})
+}
+
+func TestResolveCreatedMember(t *testing.T) {
+	const syncCreate = "synchronous create"
+	const wrongJob = "bad job identifier"
+	const pendingCreate = "create pending"
+	const foreignCluster = "foreign cluster"
+	const permissionLost = "permission lost"
+	for _, mode := range []string{"ready", syncCreate, wrongJob, pendingCreate, foreignCluster, permissionLost, "twoTargetNICs", "stoppedVM", "replacedNIC", "gateway", "wrongTag"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newEndpointFixture(t)
+			l := f.listener()
+			k, m := l.grant.Target.Key, l.grant.Plan.New
+			var reads atomic.Int32
+			serve := f.extra
+			f.extra = func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != api+vmPath {
+					serve(w, r)
+					return
+				}
+				rec := httptest.NewRecorder()
+				serve(rec, r)
+				row := rec.Body.String()
+				count := reads.Add(1)
+				switch mode {
+				case "twoTargetNICs":
+					row = strings.Replace(row, `"vmNics":[`, `"vmNics":[{"uuid":"abababababababababababababababab","vmInstanceUuid":"`+m.Binding.VMUUID+`","l3NetworkUuid":"`+networkID+`","ip":"`+oldIP+`","state":"enable"},`, 1)
+				case "stoppedVM":
+					row = strings.Replace(row, "Running", "Stopped", 1)
+				case "replacedNIC":
+					if count > 1 {
+						row = strings.Replace(row, m.NICID, "abababababababababababababababab", 1)
+					}
+				case "gateway":
+					row = strings.Replace(row, m.Address, "192.0.2.1", 1)
+				}
+				_, _ = io.WriteString(w, row)
+			}
+			f.run(t, func(ctx context.Context, compute c.Compute) {
+				op := c.Operation{Binding: m.Binding, Action: c.Create, ID: taskID}
+				receipt := c.NewReceipt(c.Completed, taskID, c.NoFailure)
+				switch mode {
+				case syncCreate:
+					receipt = c.NewReceipt(c.Completed, "", c.NoFailure)
+				case wrongJob:
+					receipt = c.NewReceipt(c.Completed, "abababababababababababababababab", c.NoFailure)
+				case pendingCreate:
+					receipt = c.NewReceipt(c.Accepted, taskID, c.NoFailure)
+				case foreignCluster:
+					op.Binding.ClusterUID = "other-cluster"
+				case permissionLost:
+					f.account.policy.Policies = nil
+				case "wrongTag":
+					op.Binding.MachineUID = "wrong"
+				}
+				got, r := compute.(interface {
+					ResolveMember(context.Context, network.Key, c.Operation, c.Receipt) (EndpointMember, c.Reason)
+				}).ResolveMember(ctx, k, op, receipt)
+				if mode == "ready" || mode == syncCreate {
+					if r != c.NoFailure || got != m || reads.Load() < 2 {
+						t.Fatalf("missing live recheck: %v, reads %d", r, reads.Load())
+					}
+				} else if r == c.NoFailure || got != (EndpointMember{}) {
+					t.Fatal("untrusted member returned")
+				}
+				if (mode == wrongJob || mode == pendingCreate || mode == foreignCluster || mode == permissionLost) && reads.Load() != 0 {
+					t.Fatal("unauthorized VM read")
+				}
+			})
+		})
+	}
 }

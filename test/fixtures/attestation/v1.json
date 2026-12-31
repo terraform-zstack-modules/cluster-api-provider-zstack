@@ -1,0 +1,74 @@
+[
+  {
+    "platform": "cloud",
+    "tag": "Absent",
+    "challenge": {
+      "version": "capz.guest/v1",
+      "nonce": "1111111111111111111111111111111111111111111111111111111111111111",
+      "issuedAt": "2026-12-01T00:00:00Z",
+      "validUntil": "2026-12-01T00:02:00Z"
+    },
+    "response": {
+      "version": "capz.guest/v1",
+      "nonce": "1111111111111111111111111111111111111111111111111111111111111111",
+      "bootID": "cbaae821-a9ce-486f-9ba7-575350c9b792",
+      "observedAt": "2026-12-01T00:00:00Z",
+      "outcome": "Consumed",
+      "originalChannel": "Present"
+    }
+  },
+  {
+    "platform": "zsvirt",
+    "tag": "Absent",
+    "challenge": {
+      "version": "capz.guest/v1",
+      "nonce": "2222222222222222222222222222222222222222222222222222222222222222",
+      "issuedAt": "2026-12-01T00:00:00Z",
+      "validUntil": "2026-12-01T00:02:00Z"
+    },
+    "response": {
+      "version": "capz.guest/v1",
+      "nonce": "2222222222222222222222222222222222222222222222222222222222222222",
+      "bootID": "cbaae822-a9ce-486f-9ba7-575350c9b792",
+      "observedAt": "2026-12-01T00:00:00Z",
+      "outcome": "Consumed",
+      "originalChannel": "Present"
+    }
+  },
+  {
+    "platform": "cloud",
+    "tag": "Absent",
+    "challenge": {
+      "version": "capz.guest/v1",
+      "nonce": "3333333333333333333333333333333333333333333333333333333333333333",
+      "issuedAt": "2026-12-01T00:00:00Z",
+      "validUntil": "2026-12-01T00:02:00Z"
+    },
+    "response": {
+      "version": "capz.guest/v1",
+      "nonce": "3333333333333333333333333333333333333333333333333333333333333333",
+      "bootID": "cbaae823-a9ce-486f-9ba7-575350c9b792",
+      "observedAt": "2026-12-01T00:00:00Z",
+      "outcome": "Consumed",
+      "originalChannel": "Absent"
+    }
+  },
+  {
+    "platform": "zsvirt",
+    "tag": "Present",
+    "challenge": {
+      "version": "capz.guest/v1",
+      "nonce": "4444444444444444444444444444444444444444444444444444444444444444",
+      "issuedAt": "2026-12-01T00:00:00Z",
+      "validUntil": "2026-12-01T00:02:00Z"
+    },
+    "response": {
+      "version": "capz.guest/v1",
+      "nonce": "4444444444444444444444444444444444444444444444444444444444444444",
+      "bootID": "cbaae824-a9ce-486f-9ba7-575350c9b792",
+      "observedAt": "2026-12-01T00:00:00Z",
+      "outcome": "Consumed",
+      "originalChannel": "Absent"
+    }
+  }
+]

@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -100,6 +101,79 @@ type plan struct {
 	principal, hash, path string
 	pin                   pin
 	objects               []*u.Unstructured
+	managed               *Journal
+}
+
+// Submitter pins the dedicated tenant service account used only by the
+// managed path. The original user remains the owner of all seven objects.
+type Submitter struct{ Name, UID string }
+
+func (p *plan) authorizedActor(user auth.UserInfo) bool {
+	a := p.approval
+	if user.Username == "" || user.Username == "system:anonymous" {
+		return false
+	}
+	if p.managed != nil && p.managed.Submitter != (Submitter{}) {
+		actor := p.managed.Submitter
+		return actor.Name != "" && len(validation.IsDNS1123Subdomain(actor.Name)) == 0 && actor.UID != "" &&
+			user.Username == "system:serviceaccount:"+p.req.Namespace+":"+actor.Name && user.UID == actor.UID &&
+			a.Principal != "" && !strings.HasPrefix(a.Principal, "system:") && a.PrincipalUID != "" && a.PrincipalUID != actor.UID
+	}
+	return a.Principal == user.Username && (a.PrincipalUID == "" || a.PrincipalUID == user.UID) &&
+		(!strings.HasPrefix(user.Username, "system:serviceaccount:") || a.PrincipalUID != "")
+}
+
+// Journal belongs to one protected request UID. Checkpoint must merge only
+// identical declaration/UIDs, and revalidate authorization before persisting.
+// Once bound, SubmitManaged only reads the existing seven-object graph.
+type Journal struct {
+	Submitter           Submitter
+	Original            Request
+	Declaration         string
+	Objects             map[string]types.UID
+	BoundInfrastructure types.UID
+	Checkpoint          func(context.Context, string, map[string]types.UID) error
+}
+
+// SubmitManaged shares Submit's authorization, admission and create-only plan.
+// No caller-supplied tenant object or status is a permissible receipt.
+func SubmitManaged(ctx context.Context, api client.Client, req Request, a Approvals, template []byte, j Journal) (Submission, error) {
+	if j.Checkpoint == nil || req.Endpoint.Mode != externalTCP || j.Objects == nil ||
+		(a.Endpoint.Available != (j.BoundInfrastructure == "")) {
+		return Submission{}, receiptError
+	}
+	original := req
+	if j.BoundInfrastructure != "" {
+		original.Workers.Replicas = j.Original.Workers.Replicas
+		if len(j.Objects) != 7 || j.Objects[infraKind+"/"+req.Name] != j.BoundInfrastructure ||
+			string(j.Objects[clusterKind+"/"+req.Name]) != a.Endpoint.ApprovedClusterUID || !validExternalID(a.Endpoint.ExternalID) {
+			return Submission{}, receiptError
+		}
+	}
+	if original != j.Original {
+		return Submission{}, changed
+	}
+	p := &plan{seen: maps.Clone(j.Objects), api: api, req: req, approval: a, managed: &j}
+	if err := p.prepare(ctx, template); err != nil {
+		return Submission{}, err
+	}
+	if j.BoundInfrastructure != "" {
+		if len(p.seen) != len(j.Objects) {
+			return Submission{}, receiptError
+		}
+		if err := p.checkpoint(ctx); err != nil {
+			return Submission{}, err
+		}
+		return p.readback(ctx, Submission{ClusterUID: p.pin.ClusterUID})
+	}
+	return p.apply(ctx)
+}
+
+func (p *plan) checkpoint(ctx context.Context) error {
+	if p.managed == nil {
+		return nil
+	}
+	return p.managed.Checkpoint(ctx, p.hash, maps.Clone(p.seen))
 }
 
 func digest(b []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(b)) }
@@ -133,12 +207,13 @@ func (p *plan) authorize(ctx context.Context) error {
 		return denied
 	}
 	user := review.Status.UserInfo
-	if user.Username == "" || user.Username == "system:anonymous" || a.Principal != user.Username ||
-		a.PrincipalUID != "" && a.PrincipalUID != user.UID ||
-		strings.HasPrefix(user.Username, "system:serviceaccount:") && a.PrincipalUID == "" {
+	if !p.authorizedActor(user) {
 		return denied
 	}
 	p.principal = fingerprint([]string{user.Username, user.UID})
+	if p.managed != nil && p.managed.Submitter != (Submitter{}) {
+		p.principal = fingerprint([]string{a.Principal, a.PrincipalUID, user.Username, user.UID})
+	}
 	groups := map[string][]string{
 		capiGroup:                     {"clusters", "machinedeployments"},
 		"infrastructure." + capiGroup: {"zstackclusters", "zstackmachinetemplates"},
@@ -184,7 +259,14 @@ func (p *plan) prepare(ctx context.Context, template []byte) error {
 	if err != nil {
 		return invalidTemplate
 	}
-	p.hash = fingerprint([]any{p.principal, p.approval.ConnectionID, p.req, p.approval.TemplateDigest, p.approval.Endpoint.ID, p.approval.Artifact.PlatformImport.SourceDigest, vars})
+	original := p.req
+	if p.managed != nil {
+		// A later resize is authorized separately. Never use its desired count
+		// to reconstruct the declaration of a bound, read-only graph.
+		original = p.managed.Original
+		vars["WORKER_MACHINE_COUNT"] = fmt.Sprint(original.Workers.Replicas)
+	}
+	p.hash = fingerprint([]any{p.principal, p.approval.ConnectionID, original, p.approval.TemplateDigest, p.approval.Endpoint.ID, p.approval.Artifact.PlatformImport.SourceDigest, vars})
 	if err = p.readPin(); err != nil {
 		return err
 	}
@@ -247,6 +329,15 @@ func (p *plan) get(ctx context.Context, want *u.Unstructured) (*u.Unstructured, 
 }
 
 func (p *plan) readPin() error {
+	if j := p.managed; j != nil {
+		if (j.Declaration == "" && len(j.Objects) != 0) || (j.Declaration != "" && j.Declaration != p.hash) {
+			return receiptError
+		}
+		if id := j.Objects[clusterKind+"/"+p.req.Name]; id != "" {
+			p.pin = pin{ClusterUID: id, Request: p.hash}
+		}
+		return nil
+	}
 	if p.path == "" {
 		return receiptError
 	}
@@ -269,6 +360,10 @@ func (p *plan) record(uid types.UID) error {
 		if p.pin.ClusterUID != uid {
 			return receiptError
 		}
+		return nil
+	}
+	if p.managed != nil {
+		p.pin = pin{ClusterUID: uid, Request: p.hash}
 		return nil
 	}
 	f, err := os.CreateTemp(filepath.Dir(p.path), ".delivery-*")
@@ -313,6 +408,9 @@ func (p *plan) inspect(ctx context.Context) error {
 			}
 		}
 		if got == nil {
+			if p.managed != nil && p.managed.BoundInfrastructure != "" {
+				return receiptError
+			}
 			if want.GetKind() == infraKind && !p.approval.Endpoint.Available {
 				return conflict
 			}
@@ -429,7 +527,9 @@ func (p *plan) checkBinding(obj *u.Unstructured, uid types.UID) error {
 		return conflict
 	}
 	if !bound {
-		if !p.approval.Endpoint.Available || ic.Spec.ControlPlaneEndpoint != nil {
+		recovering := p.managed != nil && p.managed.BoundInfrastructure != "" &&
+			ic.UID == p.managed.BoundInfrastructure && uid == p.pin.ClusterUID
+		if (!p.approval.Endpoint.Available && !recovering) || ic.Spec.ControlPlaneEndpoint != nil {
 			return conflict
 		}
 		return nil
@@ -474,7 +574,14 @@ func (p *plan) apply(ctx context.Context) (Submission, error) {
 			}
 			result.ClusterUID = got.GetUID()
 		}
+		if err = p.checkpoint(ctx); err != nil {
+			return Submission{}, err
+		}
 	}
+	return p.readback(ctx, result)
+}
+
+func (p *plan) readback(ctx context.Context, result Submission) (Submission, error) {
 	for _, want := range p.objects {
 		got, err := p.get(ctx, want)
 		if err != nil {
@@ -505,6 +612,9 @@ func (p *plan) ensure(ctx context.Context, want *u.Unstructured) (*u.Unstructure
 	}
 	created := false
 	if got == nil {
+		if p.managed != nil && p.managed.BoundInfrastructure != "" {
+			return nil, false, receiptError
+		}
 		// A previously present object vanished between checks. Re-plan from
 		// fresh reads instead of creating it without admission or UID continuity.
 		if want.GetAnnotations()[specKey] == "" {
@@ -514,6 +624,9 @@ func (p *plan) ensure(ctx context.Context, want *u.Unstructured) (*u.Unstructure
 			return nil, false, &FieldError{Field: "validUntil", Reason: "Expired"}
 		}
 		sent := want.DeepCopy()
+		if err = p.checkpoint(ctx); err != nil {
+			return nil, false, err
+		}
 		err = p.api.Create(ctx, sent, &client.CreateOptions{FieldValidation: metav1.FieldValidationStrict})
 		created = err == nil
 		if created {

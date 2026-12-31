@@ -81,6 +81,8 @@ type slot struct {
 // identity. Revisions are opaque equality tokens. Never sort resource versions
 // or reuse a snapshot read before acquiring the per-identity lock.
 type Pool struct {
+	route     Route
+	shutdown  func(context.Context) error
 	preflight func(context.Context, contracts.Compute) error
 	closed    atomic.Bool
 	reader    client.Reader
@@ -114,6 +116,19 @@ func NewCheckedPool(reader client.Reader, authorize Authorize, open Open, timeou
 	return pool, nil
 }
 
+// Route lends an already isolated compute projection. It never receives a
+// Secret reader, a login or a fallback to direct platform access.
+type Route func(context.Context, Request, func(context.Context, contracts.Compute)) error
+
+// NewRoutedPool shares identity locking, authorization and shutdown fencing
+// with direct loans. The route owns any subsidiary pools.
+func NewRoutedPool(authorize Authorize, route Route, shutdown func(context.Context) error, timeout time.Duration) (*Pool, error) {
+	if authorize == nil || route == nil || timeout <= 0 {
+		return nil, ErrAccessDenied
+	}
+	return &Pool{authorize: authorize, route: route, shutdown: shutdown, timeout: timeout}, nil
+}
+
 // WithSession lends a client for a single synchronous operation. The callback
 // must use the provided context and must not retain the client. Capture the
 // operation receipt separately so SDK errors cannot escape via this method.
@@ -145,6 +160,9 @@ func (p *Pool) WithSession(ctx context.Context, req Request, dispatch func(conte
 	// Authorization may have changed while this caller waited.
 	if err = p.confirm(ctx, req, reg); err != nil {
 		return err
+	}
+	if p.route != nil {
+		return p.route(ctx, req, dispatch)
 	}
 	m, err := readMaterial(ctx, p.reader, reg)
 	if err != nil {
@@ -208,7 +226,7 @@ func (p *Pool) prepare(ctx context.Context, s *slot, reg Registration, m materia
 			return err
 		}
 	}
-	hc, err := newHTTPClient(reg.Endpoint, m.ca, p.timeout)
+	hc, err := reg.NewHTTPClient(m.ca, p.timeout)
 	if err != nil {
 		return err
 	}
@@ -290,5 +308,8 @@ func (p *Pool) Close(ctx context.Context) error {
 		}
 		return true
 	})
+	if p.shutdown != nil && p.shutdown(ctx) != nil {
+		return ErrRevocationPending
+	}
 	return result
 }

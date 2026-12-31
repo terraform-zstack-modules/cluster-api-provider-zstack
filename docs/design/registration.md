@@ -13,8 +13,9 @@
 | 字段组 | 管理员必须核实的事实 |
 | --- | --- |
 | tenant、namespace、clusterName、clusterUID、infrastructureUID | 已认证主体获准使用该命名空间和集群，两个 UID 对应当前 Cluster 与 ZStackCluster，重建后重新核验 |
-| connectionID、project、accountUUID、endpoint | 不可复用的连接身份和已核实的账户项目映射，地址只含 HTTPS 源站及可选端口，不带路径、用户名、查询或片段 |
-| connectionSecret、caSecret | 同一命名空间的不同 Secret，前者的 credentials 为包含 accountName、userName、password 的 JSON，后者的 ca.crt 为校验链。凭据仅由身份池读取 |
+| connectionID、project、accountUUID、endpoint | 不可复用的连接身份和已核实的账户项目映射，默认地址只含 HTTPS 源站及可选端口，不带路径、用户名、查询或片段 |
+| allowInsecureHTTP | 默认关闭。仅[隔离管理网的 HTTP 源站](connection.md)设为 true，必须省略 caSecret |
+| connectionSecret、caSecret | HTTPS 使用同一命名空间的不同 Secret，前者的 credentials 为包含 accountName、userName、password 的 JSON，后者的 ca.crt 为校验链。凭据仅由身份池读取 |
 | networkID、imageID、controlPlane、worker | 当前授权项目中可用的镜像、L3 和每角色规格。与 Machine 的版本、镜像、网络、offeringID 和根盘 GiB 逐项相符。此版本不放行自由填写的 CPU 和内存 |
 | reservation、validUntil | 独占预留记录、静态 IP 授权、路由与 SAN 证据。管理、节点、Pod 和 Service 网络互不重叠。Cluster 显式声明单一 Pod 和 Service CIDR。失效时间为全部授权及预留中最早的截止时间，采用 RFC3339 |
 | evidence.serverVersion、sdkVersion、profileVerified、protectedBindings | 该发行版与锁定 SDK 已核实，账户子用户、配额、权限、独占 UUID 及不可伪造的所有权保护已验证。普通用户标签不能单独作为凭证 |

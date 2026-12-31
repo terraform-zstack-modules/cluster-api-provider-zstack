@@ -141,3 +141,41 @@ func (g Grant) validPlan(p Plan, n Network) bool {
 func (g Grant) ValidateRanges(ranges []network.Range) c.Reason {
 	return g.checkRanges(ranges)
 }
+
+// ValidateDelegation checks a site-supplied plan against the listener's
+// independently registered address inventory. Live NIC ownership is checked
+// by the existing management reconciliation immediately before changes.
+func (g Grant) ValidateDelegation(t Target, n Network) c.Reason {
+	if reason := t.check(t.Key.Scope.Platform); reason != c.NoFailure {
+		return reason
+	}
+	if reason := g.check(t); reason != c.NoFailure {
+		return reason
+	}
+	if reason := g.checkNetwork(n); reason != c.NoFailure {
+		return reason
+	}
+	if !g.DelegateMembers || !g.validPlan(g.Plan, n) {
+		return c.PermissionDenied
+	}
+	return c.NoFailure
+}
+
+// SupportsMember checks the live management network before a discovered NIC
+// is returned. The independently issued grant adds its own reserved ranges.
+func (n Network) SupportsMember(k network.Key, m Member) bool {
+	if n.Type != "L3BasicNetwork" || !n.DHCP || !n.Userdata || len(n.Ranges) == 0 {
+		return false
+	}
+	addr, err := netip.ParseAddr(m.Address)
+	if err != nil {
+		return false
+	}
+	for _, r := range n.Ranges {
+		prefix, err := netip.ParsePrefix(r.CIDR)
+		if err != nil || r.NetworkID != k.NetworkID || prefix != prefix.Masked() || !usable(prefix, addr) || r.Gateway == m.Address {
+			return false
+		}
+	}
+	return true
+}

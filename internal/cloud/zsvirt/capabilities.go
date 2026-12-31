@@ -129,7 +129,7 @@ func loginRequest(raw []byte, accountMode bool) (string, map[string]map[string]s
 
 func newOpen(resolve Resolve, accountMode bool) identity.Open {
 	return func(ctx context.Context, reg identity.Registration, client *http.Client, credentials identity.Credentials) (identity.Session, error) {
-		if resolve == nil || client == nil || !strings.HasPrefix(reg.Endpoint, "https://") ||
+		if resolve == nil || client == nil || !reg.AllowsClient(client) ||
 			reg.Scope.Platform != c.ZSvirt || !reg.VersionVerified {
 			return nil, identity.ErrTargetDenied
 		}
@@ -253,13 +253,14 @@ func (s *session) exchange(ctx context.Context, method, path string, payload, ou
 func managementClient(endpoint string, hc *http.Client, accountMode bool) (*sdk.ZSClient, error) {
 	u, err := url.Parse(endpoint)
 	cloner, ok := hc.Transport.(interface{ Clone() *http.Transport })
-	if err != nil || !ok || u.Scheme != "https" || u.Hostname() == "" || u.Path != "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+	if err != nil || !ok || (u.Scheme != "https" && !identity.PrivateHTTPOrigin(endpoint)) || u.Hostname() == "" || u.Path != "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return nil, identity.ErrTargetDenied
 	}
 	tr := cloner.Clone()
-	if tr.TLSClientConfig == nil || tr.TLSClientConfig.InsecureSkipVerify || tr.TLSClientConfig.RootCAs == nil {
+	if u.Scheme == "https" && (tr.TLSClientConfig == nil || tr.TLSClientConfig.InsecureSkipVerify || tr.TLSClientConfig.RootCAs == nil) {
 		return nil, identity.ErrTLSUntrusted
 	}
+	tr.Proxy = nil
 	tr.DisableKeepAlives = true
 	port := 443
 	if u.Port() != "" {
@@ -272,7 +273,7 @@ func managementClient(endpoint string, hc *http.Client, accountMode bool) (*sdk.
 	if strings.Contains(host, ":") {
 		host = "[" + host + "]"
 	}
-	cfg := sdk.NewZSConfig(host, port, "zstack").LoginAccountUser("", "", "").WithAPITransport("https", tr).RetryTimes(0)
+	cfg := sdk.NewZSConfig(host, port, "zstack").LoginAccountUser("", "", "").WithAPITransport(u.Scheme, tr).RetryTimes(0)
 	if accountMode {
 		cfg.LoginAccount("", "")
 	}
@@ -373,6 +374,7 @@ func query[T any](ctx context.Context, s *session, path, filter string) ([]T, c.
 // Decode only the required inventory fields, independent of platform date layouts.
 type networkRow struct {
 	UUID, State     string
+	System          *bool
 	NetworkServices []struct{ L3NetworkUuid, NetworkServiceProviderUuid, NetworkServiceType string }
 }
 
@@ -404,7 +406,7 @@ func (s *session) Capabilities(ctx context.Context, scope c.Scope, network strin
 	}
 	caps := c.Capabilities{Scope: scope, NetworkID: network, Permissions: grantsByAction, TaskQuery: c.Allowed,
 		Network: c.Denied, BootstrapDelivery: c.Denied, MaxBootstrapBytes: profile.MaxBootstrapBytes}
-	if nets[0].State == stateEnabled {
+	if nets[0].State == stateEnabled && nets[0].System != nil && !*nets[0].System {
 		for _, service := range nets[0].NetworkServices {
 			if service.L3NetworkUuid != network || service.NetworkServiceProviderUuid == "" {
 				continue

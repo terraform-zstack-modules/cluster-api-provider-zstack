@@ -1,0 +1,28 @@
+{
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {"name": "kube-vip-lab", "namespace": "kube-system"},
+  "spec": {
+    "hostNetwork": true,
+    "automountServiceAccountToken": false,
+    "containers": [{
+      "name": "kube-vip",
+      "image": "ghcr.io/kube-vip/kube-vip@sha256:f28754a61df3fd72136422d32c85d85a37cb0db592df5b1892316709cdb24c9e",
+      "imagePullPolicy": "Never",
+      "args": [
+        "manager", "--controlplane", "--arp", "--interface", "eth0",
+        "--address", "192.0.2.100", "--leaderElection", "--leaderElectionType", "etcd",
+        "--etcdEndpoints", "https://192.0.2.1:2379",
+        "--etcdCACert", "/tls/ca.pem", "--etcdCert", "/tls/node.pem",
+        "--etcdKey", "/tls/node.key", "--prometheusHTTPServer="
+      ],
+      "env": [{"name": "vip_nodename", "valueFrom": {"fieldRef": {"fieldPath": "spec.nodeName"}}}],
+      "securityContext": {
+        "allowPrivilegeEscalation": false,
+        "capabilities": {"drop": ["ALL"], "add": ["NET_ADMIN", "NET_RAW"]}
+      },
+      "volumeMounts": [{"name": "tls", "mountPath": "/tls", "readOnly": true}]
+    }],
+    "volumes": [{"name": "tls", "hostPath": {"path": "/etc/kube-vip-lab", "type": "Directory"}}]
+  }
+}

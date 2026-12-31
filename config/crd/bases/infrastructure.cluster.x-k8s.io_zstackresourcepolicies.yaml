@@ -1,0 +1,167 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    api-approved.kubernetes.io: unapproved, experimental-only
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: zstackresourcepolicies.infrastructure.cluster.x-k8s.io
+spec:
+  group: infrastructure.cluster.x-k8s.io
+  names:
+    kind: ZStackResourcePolicy
+    listKind: ZStackResourcePolicyList
+    plural: zstackresourcepolicies
+    singular: zstackresourcepolicy
+  scope: Cluster
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: ZStackResourcePolicy is a site administrator resource.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              ZStackResourcePolicySpec authorizes a single namespace, project and
+              release. Additional combinations require explicit independent grants.
+            properties:
+              accountUUID:
+                pattern: ^[0-9a-f]{32}$
+                type: string
+              addressPool:
+                description: Reserved, canonical IPv4 CIDR for this mode.
+                maxLength: 18
+                minLength: 9
+                type: string
+              allowStopStart:
+                type: boolean
+              enabled:
+                type: boolean
+              endpointMode:
+                enum:
+                - KubeVIP
+                - ExternalTCP
+                type: string
+              identityRef:
+                description: SiteReference pins the original object even if its name
+                  is reused.
+                properties:
+                  name:
+                    maxLength: 253
+                    pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                    type: string
+                  uid:
+                    maxLength: 128
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                - uid
+                type: object
+              imageID:
+                pattern: ^[0-9a-f]{32}$
+                type: string
+              kubernetesVersion:
+                maxLength: 64
+                pattern: ^v[0-9]+[.][0-9]+[.][0-9]+$
+                type: string
+              namespaceSelector:
+                description: SiteReference pins the original object even if its name
+                  is reused.
+                properties:
+                  name:
+                    maxLength: 253
+                    pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                    type: string
+                  uid:
+                    maxLength: 128
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                - uid
+                type: object
+              networkID:
+                pattern: ^[0-9a-f]{32}$
+                type: string
+              nodeQuota:
+                description: NodeQuota counts control plane and worker VMs across
+                  all requests.
+                format: int32
+                minimum: 2
+                type: integer
+              project:
+                maxLength: 128
+                pattern: ^[a-zA-Z0-9_.-]+$
+                type: string
+              retirement:
+                enum:
+                - Delay
+                type: string
+              validUntil:
+                format: date-time
+                type: string
+            required:
+            - accountUUID
+            - addressPool
+            - allowStopStart
+            - enabled
+            - endpointMode
+            - identityRef
+            - imageID
+            - kubernetesVersion
+            - namespaceSelector
+            - networkID
+            - nodeQuota
+            - project
+            - retirement
+            - validUntil
+            type: object
+            x-kubernetes-validations:
+            - message: grant scope is immutable
+              rule: self.identityRef == oldSelf.identityRef && self.namespaceSelector
+                == oldSelf.namespaceSelector && self.project == oldSelf.project &&
+                self.accountUUID == oldSelf.accountUUID
+          status:
+            description: SiteStatus reports validation only. It is never used as a
+              write grant.
+            properties:
+              observedGeneration:
+                format: int64
+                minimum: 1
+                type: integer
+              reason:
+                enum:
+                - Validated
+                - Denied
+                - Expired
+                - Unavailable
+                type: string
+            required:
+            - observedGeneration
+            - reason
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

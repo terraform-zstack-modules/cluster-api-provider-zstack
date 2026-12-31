@@ -1,0 +1,14 @@
+# Protected management namespace. Bind only to the independent ExternalTCP listener.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: capz-address-observer
+rules:
+- apiGroups: [""]
+  resources: ["configmaps"]
+  resourceNames: ["capz-address-leases", "capz-address-ipam", "capz-address-ownership", "capz-gateway-permits"]
+  verbs: ["get"]
+- apiGroups: [""]
+  resources: ["configmaps"]
+  resourceNames: ["capz-address-inventory"]
+  verbs: ["get", "patch"]

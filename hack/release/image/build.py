@@ -64,7 +64,8 @@ def digest(data):
 
 def snapshot(work):
     paths = [ROOT / name for name in ("go.mod", "go.sum", "hack/versions.env")]
-    for tree in ("cmd", "internal", "api"):
+    paths.extend(ROOT / "templates/addons/cni" / f for f in ("calico.yaml", "lock.json", "installer-rbac.yaml"))
+    for tree in ("cmd", "internal", "api", "templates"):
         for path in (ROOT / tree).rglob("*.go"):
             if not path.name.endswith("_test.go"):
                 paths.append(path)

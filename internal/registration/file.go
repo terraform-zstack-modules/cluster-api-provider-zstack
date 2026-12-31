@@ -70,8 +70,9 @@ type grant struct {
 	Project           string        `json:"project"`
 	AccountUUID       string        `json:"accountUUID"`
 	Endpoint          string        `json:"endpoint"`
+	AllowInsecureHTTP bool          `json:"allowInsecureHTTP,omitempty"`
 	Credential        string        `json:"connectionSecret"`
-	CA                string        `json:"caSecret"`
+	CA                string        `json:"caSecret,omitempty"`
 	NetworkID         string        `json:"networkID"`
 	ImageID           string        `json:"imageID"`
 	ControlPlane      shape         `json:"controlPlane"`
@@ -159,6 +160,8 @@ type logIsolation struct {
 }
 
 type evidence struct {
+	LogScope            string       `json:"logScope,omitempty"`
+	RequestUID          string       `json:"requestUID,omitempty"`
 	PlatformImageDigest string       `json:"platformImageDigest,omitempty"`
 	ConfigurationDigest string       `json:"configurationDigest,omitempty"`
 	LogIsolationDigest  string       `json:"logIsolationDigest,omitempty"`
@@ -274,7 +277,20 @@ func (f frontend) valid(r reservation) bool {
 		f.NodeReturnRoute && f.HealthRoute && f.ExternalManagement
 }
 
+func (g grant) validOrigin() bool {
+	if g.AllowInsecureHTTP {
+		return g.CA == "" && identity.PrivateHTTPOrigin(g.Endpoint)
+	}
+	u, err := url.Parse(g.Endpoint)
+	return len(validation.IsDNS1123Subdomain(g.CA)) == 0 && err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && g.Endpoint == "https://"+u.Host
+}
+
 func (g grant) valid(version int) bool {
+	if g.Evidence.LogScope != "" || g.Evidence.RequestUID != "" {
+		if version != 2 || g.Evidence.Access != gatewayAccess || g.Evidence.LogScope != CAPZLogs || strings.TrimSpace(g.Evidence.RequestUID) == "" {
+			return false
+		}
+	}
 	for _, s := range []string{g.Tenant, g.ConnectionID, g.Project, g.ClusterUID, g.InfrastructureUID} {
 		if s == "" || strings.TrimSpace(s) != s {
 			return false
@@ -283,7 +299,7 @@ func (g grant) valid(version int) bool {
 	if len(validation.IsDNS1123Label(g.Namespace)) != 0 || g.CA == g.Credential {
 		return false
 	}
-	for _, name := range []string{g.ClusterName, g.CA, g.Credential} {
+	for _, name := range []string{g.ClusterName, g.Credential} {
 		if len(validation.IsDNS1123Subdomain(name)) != 0 {
 			return false
 		}
@@ -293,11 +309,7 @@ func (g grant) valid(version int) bool {
 			return false
 		}
 	}
-	u, err := url.Parse(g.Endpoint)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || g.Endpoint != "https://"+u.Host {
-		return false
-	}
-	return g.ControlPlane.valid(g.legacy()) && g.Worker.valid(g.legacy()) &&
+	return g.validOrigin() && g.ControlPlane.valid(g.legacy()) && g.Worker.valid(g.legacy()) &&
 		g.Reservation.valid() && g.validMode(version) && g.Evidence.valid(g.scope().Platform)
 }
 

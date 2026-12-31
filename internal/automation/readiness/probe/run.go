@@ -41,6 +41,7 @@ type round struct {
 	systemUID types.UID
 	receipts  []resource
 	uncertain bool
+	journal   func(Receipt) error
 }
 
 type resource struct {
@@ -80,6 +81,9 @@ func (r *round) run(ctx context.Context) string {
 		return "ServiceCreateFailed"
 	}
 	r.receipts = append(r.receipts, resource{name: svc.Name, uid: created.UID, service: true})
+	if !r.persist() {
+		return failed
+	}
 	ip := created.Spec.ClusterIP
 	if !validService(created, svc, ip) || !ipv4(ready.Status.PodIP) || ip == ready.Status.PodIP {
 		return unsafe
@@ -135,6 +139,9 @@ func (r *round) launch(ctx context.Context, m cluster.MemberStatus, want *v1.Pod
 		return nil, "PodCreateFailed"
 	}
 	r.receipts = append(r.receipts, resource{name: want.Name, uid: got.UID})
+	if !r.persist() {
+		return nil, failed
+	}
 	uid := got.UID
 	for {
 		if got.UID != uid || got.DeletionTimestamp != nil || !unmodified(got, want) {
@@ -285,11 +292,30 @@ func (r *round) cleanup(ctx context.Context) bool {
 
 func execute(ctx context.Context, api core.CoreV1Interface, system types.UID,
 	report cluster.WorkloadReport) cluster.ProbeEvidence {
+	return tracked(ctx, api, system, report, NewRound(), nil)
+}
+
+func NewRound() string {
 	var id [16]byte
 	_, _ = rand.Read(id[:])
-	e := cluster.ProbeEvidence{Round: hex.EncodeToString(id[:]), ClusterUID: report.ClusterUID,
-		Version: report.Version, Members: report.ProbeMembers(), StartedAt: time.Now().UTC()}
-	r := round{api: api, systemUID: system, report: report, evidence: &e}
+	return hex.EncodeToString(id[:])
+}
+
+// Receipt is emitted synchronously before proceeding to another write.
+type Receipt struct {
+	Name    string
+	UID     types.UID
+	Service bool
+}
+
+func (r *round) persist() bool {
+	last := r.receipts[len(r.receipts)-1]
+	return r.journal == nil || r.journal(Receipt{last.name, last.uid, last.service}) == nil
+}
+
+func tracked(ctx context.Context, api core.CoreV1Interface, system types.UID, report cluster.WorkloadReport, id string, journal func(Receipt) error) cluster.ProbeEvidence {
+	e := cluster.ProbeEvidence{Round: id, ClusterUID: report.ClusterUID, Version: report.Version, Members: report.ProbeMembers(), StartedAt: time.Now().UTC()}
+	r := round{api: api, systemUID: system, report: report, evidence: &e, journal: journal}
 	deadline, cancel := context.WithTimeout(ctx, 150*time.Second)
 	defer cancel()
 	e.Result = r.run(deadline)

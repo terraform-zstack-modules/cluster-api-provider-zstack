@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"net/http"
+	"net/netip"
 	"slices"
 
 	auth "k8s.io/api/authentication/v1"
@@ -43,16 +44,35 @@ type AccessPin struct {
 // Deliver obtains fresh, UID-bound KCP credentials. The recipient is called
 // once, synchronously, only after the API and a second management read agree.
 func (r Reader) Deliver(ctx context.Context, owner *clusterv1.Cluster, target *infra.ZStackCluster, pin AccessPin, send func([]byte) error) error {
+	return r.deliver(ctx, owner, target, pin, netip.Addr{}, nil, send)
+}
+
+// DeliverAt permits an independently authorized management path after
+// frontend detachment. Validate the original endpoint in the kubeconfig
+// before requiring the same CA, private IP SAN and previously pinned UID.
+func (r Reader) DeliverAt(ctx context.Context, owner *clusterv1.Cluster, target *infra.ZStackCluster, pin AccessPin, ip netip.Addr, send func([]byte) error) error {
+	if !ip.Is4() || !ip.IsPrivate() || pin.SystemUID == "" || owner == nil || owner.Spec.ControlPlaneEndpoint.Port != 6443 {
+		return ErrUnavailable
+	}
+	return r.deliver(ctx, owner, target, pin, ip, nil, send)
+}
+
+// DeliverRetiring requires a fresh cancellation grant for the original
+// request, Cluster, infrastructure and private member before each read.
+// Deletion never relaxes the Secret's liveness or identity checks.
+func (r Reader) DeliverRetiring(ctx context.Context, owner *clusterv1.Cluster, target *infra.ZStackCluster, pin AccessPin, ip netip.Addr, check func(context.Context) error, send func([]byte) error) error {
+	if check == nil || !ip.Is4() || !ip.IsPrivate() || pin.SystemUID == "" || owner == nil || owner.Spec.ControlPlaneEndpoint.Port != 6443 {
+		return ErrUnavailable
+	}
+	return r.deliver(ctx, owner, target, pin, ip, check, send)
+}
+
+func (r Reader) deliver(ctx context.Context, owner *clusterv1.Cluster, target *infra.ZStackCluster, pin AccessPin, backend netip.Addr, check func(context.Context) error, send func([]byte) error) error {
 	if owner == nil || target == nil || r.Management == nil || r.Authorize == nil || send == nil || pin.KCPUID == "" || pin.SecretUID == "" || pin.ManagementUID == "" {
 		return ErrUnavailable
 	}
 	load := func() ([]byte, error) {
-		var c clusterv1.Cluster
-		var z infra.ZStackCluster
-		if !r.live(ctx, owner, &c) || !r.live(ctx, target, &z) || !linked(&c, &z) || r.Authorize(ctx, &c, &z) != nil {
-			return nil, ErrUnavailable
-		}
-		return r.pinnedCredentials(ctx, &c, &pin)
+		return r.loadPinned(ctx, owner, target, pin, check)
 	}
 	data, err := load()
 	if err != nil {
@@ -65,6 +85,9 @@ func (r Reader) Deliver(ctx context.Context, owner *clusterv1.Cluster, target *i
 	cfg, err := parseTLS(data, owner.Name, "https://"+ep.String(), &raw)
 	if err != nil || !exactPEM(&raw, pin.CA) {
 		return ErrUnavailable
+	}
+	if backend.IsValid() {
+		ep.Host = backend.String()
 	}
 	api := newAPI(cfg, ep)
 	defer api.client.CloseIdleConnections()
@@ -111,4 +134,18 @@ func (api *workloadAPI) authenticate(ctx context.Context, pin AccessPin) bool {
 	}
 	u := review.Status.UserInfo
 	return u.Username == "kubernetes-admin" && slices.Contains(u.Groups, "system:masters")
+}
+
+func (r Reader) loadPinned(ctx context.Context, owner *clusterv1.Cluster, target *infra.ZStackCluster, pin AccessPin, check func(context.Context) error) ([]byte, error) {
+	retiring := check != nil
+
+	if retiring && check(ctx) != nil {
+		return nil, ErrUnavailable
+	}
+	var c clusterv1.Cluster
+	var z infra.ZStackCluster
+	if !r.sameObject(ctx, owner, &c, retiring) || !r.sameObject(ctx, target, &z, retiring) || !linked(&c, &z) || r.Authorize(ctx, &c, &z) != nil {
+		return nil, ErrUnavailable
+	}
+	return r.credentialsFor(ctx, &c, &pin, retiring)
 }

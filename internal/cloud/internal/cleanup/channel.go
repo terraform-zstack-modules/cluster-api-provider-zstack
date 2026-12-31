@@ -141,6 +141,12 @@ func permitted(g Grant, e vm.CleanupEvidence, a action) bool {
 	}
 }
 
+// projectedTag exposes no generic SDK call. The Gateway independently checks
+// owner, image, account, network, unique tag and the exact action permission.
+type projectedTag interface {
+	BootstrapTag(context.Context, vm.Delivery, string, string, bool) (vm.CopyState, error)
+}
+
 func (ch Channel) run(ctx context.Context, d vm.Delivery, a action) (vm.CleanupEvidence, error) {
 	var none vm.CleanupEvidence
 	g, err := ch.resolve(ctx, d)
@@ -168,10 +174,25 @@ func (ch Channel) run(ctx context.Context, d vm.Delivery, a action) (vm.CleanupE
 	opErr := errUnavailable
 	err = ch.Pool.WithSession(ctx, req, func(ctx context.Context, compute c.Compute) {
 		backend := ch.Borrow(compute)
-		if backend.Account != g.Account || backend.Owner == nil || backend.Call == nil {
-			return
+		if remote, ok := compute.(projectedTag); ok {
+			if g.Access != "Gateway" {
+				return
+			}
+			state, e := remote.BootstrapTag(ctx, d, g.Account, g.TagUUID, false)
+			if e != nil || (state != vm.CopyReadable && state != vm.CopyUnreadable) {
+				return
+			}
+			guest.Platform = state
+			backend = Backend{Delete: func(ctx context.Context, tag, _ string) error {
+				_, e := remote.BootstrapTag(ctx, d, g.Account, tag, true)
+				return e
+			}}
+		} else {
+			if backend.Account != g.Account || backend.Owner == nil || backend.Call == nil {
+				return
+			}
+			guest.Platform = backend.read(ctx, g)
 		}
-		guest.Platform = backend.read(ctx, g)
 		if guest.Platform == vm.CopyUnknown {
 			return
 		}

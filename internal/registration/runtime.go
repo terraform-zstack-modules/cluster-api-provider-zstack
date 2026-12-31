@@ -39,10 +39,13 @@ import (
 // Store has no default tenant or backend. FirstCreate reads only Kubernetes
 // records. It must never borrow the session from which it was invoked.
 type Store struct {
-	Path        string
-	CleanupDir  string
-	Reader      client.Reader
-	FirstCreate func(context.Context, client.Reader, network.Key, string) (c.Operation, error)
+	// CurrentPublication checks the exact live publication before a managed
+	// create, even if the projected Secret volume is one revision behind.
+	CurrentPublication func(context.Context, string, string) bool
+	Path               string
+	CleanupDir         string
+	Reader             client.Reader
+	FirstCreate        func(context.Context, client.Reader, network.Key, string) (c.Operation, error)
 }
 
 type claimKey struct{}
@@ -152,8 +155,11 @@ func (s Store) Authorize(ctx context.Context, req identity.Request) (identity.Re
 		req.ConnectionSecret.Namespace != g.Namespace || req.ConnectionSecret.Name != g.Credential || (req.Bound != nil && *req.Bound != g.scope()) {
 		return identity.Registration{}, identity.ErrAccessDenied
 	}
-	return identity.Registration{Scope: g.scope(), Tenant: g.Tenant, Endpoint: g.Endpoint, Credential: req.ConnectionSecret,
-		CA: client.ObjectKey{Namespace: g.Namespace, Name: g.CA}, VersionVerified: true}, nil
+	reg := identity.Registration{Scope: g.scope(), Tenant: g.Tenant, Endpoint: g.Endpoint, AllowInsecureHTTP: g.AllowInsecureHTTP, Credential: req.ConnectionSecret, VersionVerified: true}
+	if !g.AllowInsecureHTTP {
+		reg.CA = client.ObjectKey{Namespace: g.Namespace, Name: g.CA}
+	}
+	return reg, nil
 }
 
 // APICheckApiPermissionMsg resolves class names, not SDK action names.
@@ -201,7 +207,18 @@ func (s Store) Resolve(ctx context.Context, key network.Key) (network.Reservatio
 }
 
 func (s Store) Sessions() (*identity.Pool, error) {
-	return identity.NewCheckedPool(s.Reader, s.Authorize, s.open, 30*time.Second, s.preflight)
+	return identity.NewCheckedPool(s.Reader, s.directLogin, s.open, 30*time.Second, s.preflight)
+}
+
+// Automatic publications refer to a site credential. Never resolve a
+// same-named tenant Secret in the direct SDK path. BindingStore still uses
+// Authorize to compare metadata without reading login material.
+func (s Store) directLogin(ctx context.Context, req identity.Request) (identity.Registration, error) {
+	g, err := s.current(ctx)
+	if err != nil || g.Evidence.LogScope == CAPZLogs {
+		return identity.Registration{}, identity.ErrAccessDenied
+	}
+	return s.Authorize(ctx, req)
 }
 
 func (s Store) open(ctx context.Context, reg identity.Registration, hc *http.Client, cred identity.Credentials) (identity.Session, error) {
@@ -242,6 +259,9 @@ func (s Store) AuthorizeCreate(ctx context.Context, b c.Binding) c.Decision {
 	m, ok := ctx.Value(machineKey{}).(machineClaim)
 	if err != nil || !ok || m.Cancel || g.scope() != b.Scope || g.ClusterUID != b.ClusterUID ||
 		b.MachineUID == "" || string(m.Target.MachineUID) != b.MachineUID || !uuid.MatchString(b.VMUUID) {
+		return c.Denied
+	}
+	if g.Evidence.LogScope == CAPZLogs && (s.CurrentPublication == nil || !s.CurrentPublication(ctx, g.Evidence.RequestUID, stamp(g))) {
 		return c.Denied
 	}
 	if g.legacy() || g.logsVerified(time.Now()) {

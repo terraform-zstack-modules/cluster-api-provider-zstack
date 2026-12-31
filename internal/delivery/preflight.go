@@ -276,13 +276,7 @@ func Preflight(ctx context.Context, r Request, a Approvals) (map[string]string, 
 	if issue := r.checkAddress(a, scope); issue != nil {
 		return nil, issue
 	}
-	if issue := r.checkRelease(a, scope); issue != nil {
-		return nil, issue
-	}
-	if issue := r.ControlPlane.checkShape("controlPlane", a.ControlPlane, a.Artifact.BuildOutput.VirtualBytes, r.Endpoint.Mode == externalTCP); issue != nil {
-		return nil, issue
-	}
-	if issue := r.Workers.checkShape("workers", a.Workers, a.Artifact.BuildOutput.VirtualBytes, r.Endpoint.Mode == externalTCP); issue != nil {
+	if issue := r.checkMaterials(a, scope); issue != nil {
 		return nil, issue
 	}
 	vars := map[string]string{
@@ -301,4 +295,39 @@ func Preflight(ctx context.Context, r Request, a Approvals) (map[string]string, 
 		}
 	}
 	return vars, nil
+}
+
+func (r Request) checkMaterials(a Approvals, scope contracts.Scope) *FieldError {
+	if issue := r.checkRelease(a, scope); issue != nil {
+		return issue
+	}
+	if issue := r.ControlPlane.checkShape("controlPlane", a.ControlPlane, a.Artifact.BuildOutput.VirtualBytes, r.Endpoint.Mode == externalTCP); issue != nil {
+		return issue
+	}
+	if issue := r.Workers.checkShape("workers", a.Workers, a.Artifact.BuildOutput.VirtualBytes, r.Endpoint.Mode == externalTCP); issue != nil {
+		return issue
+	}
+	return nil
+}
+
+// CheckResources validates a site plan before an endpoint lease exists. This
+// does not produce render inputs. Submission must run the full Preflight.
+func CheckResources(ctx context.Context, r Request, a Approvals) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if issue := r.checkScope(a); issue != nil {
+		return issue
+	}
+	if list := webhook.ValidateReplicas(r.ControlPlane.Replicas, r.Workers.Replicas, a.WorkerCapacity); len(list) != 0 {
+		return &FieldError{list[0].Field, list[0].Detail}
+	}
+	if !cloudID.MatchString(r.Network.ID) {
+		return &FieldError{"network.id", "InvalidNetworkID"}
+	}
+	scope := contracts.Scope{Platform: contracts.Platform(r.Platform), Namespace: r.Namespace, ConnectionID: a.ConnectionID, Project: r.Project}
+	if issue := r.checkMaterials(a, scope); issue != nil {
+		return issue
+	}
+	return nil
 }
