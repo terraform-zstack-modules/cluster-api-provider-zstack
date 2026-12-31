@@ -45,6 +45,7 @@ import (
 
 type authority struct {
 	Snapshot
+	failSeal                           bool
 	history                            registration.History
 	writes                             []Phase
 	revoked, revokeAtDispatch, expired bool
@@ -56,6 +57,25 @@ func (a *authority) Observe(context.Context, approval.Target) (Snapshot, error) 
 	}
 	a.revoked = a.revokeAtDispatch
 	return a.Snapshot, nil
+}
+func (a *authority) RecordHandoff(_ context.Context, s Snapshot) error {
+	if a.failSeal || s.Revision != a.Revision {
+		return ErrUnknown
+	}
+	a.Revision += "-sealed"
+	return nil
+}
+func TestHandoffMustCommitBeforeClusterDelete(t *testing.T) {
+	a, r := fixture(t)
+	a.Machines[operation] = safe(a.Machines[operation])
+	a.failSeal = true
+	if _, err := r.Reconcile(t.Context(), a.Target); err == nil || r.API.Get(t.Context(), a.Target.Key, &capi.Cluster{}) != nil {
+		t.Fatal("uncertain seal released cluster")
+	}
+	a.failSeal = false
+	if phase, err := r.Reconcile(t.Context(), a.Target); err != nil || phase != Delete {
+		t.Fatalf("own ledger update blocked deletion: %v %v", phase, err)
+	}
 }
 func (a *authority) Apply(_ context.Context, w Work) error {
 	a.writes = append(a.writes, w.Phase)

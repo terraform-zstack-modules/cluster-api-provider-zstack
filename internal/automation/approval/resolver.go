@@ -307,6 +307,31 @@ func (r *Resolver) ForSubmission(ctx context.Context, prior *Plan, ep d.Endpoint
 	if p.Generation != prior.Generation || p.profileVersion != prior.profileVersion || p.Grant.Binding != prior.Grant.Binding {
 		return nil, ErrChanged
 	}
+	return r.withEndpoint(ctx, p, ep)
+}
+
+// Published resolves a previously bound endpoint in one fresh online
+// preflight. It accepts no prior plan. Allocation and initial submission
+// still require separate Prepare and ForSubmission calls.
+func (r *Resolver) Published(ctx context.Context, ref Target, current func(*Plan) (d.EndpointApproval, error)) (*Plan, error) {
+	if current == nil {
+		return nil, ErrEndpoint
+	}
+	p, err := r.Prepare(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	ep, err := current(p)
+	if err != nil {
+		return nil, err
+	}
+	if err = r.current(ctx, p); err != nil {
+		return nil, err
+	}
+	return r.withEndpoint(ctx, p, ep)
+}
+
+func (r *Resolver) withEndpoint(ctx context.Context, p *Plan, ep d.EndpointApproval) (*Plan, error) {
 	pool, err := netip.ParsePrefix(p.Grant.Policy.AddressPool)
 	reserved, rangeErr := netip.ParsePrefix(ep.Reserved)
 	if err != nil || rangeErr != nil || !pool.Contains(reserved.Addr()) || reserved.Bits() < pool.Bits() ||

@@ -79,6 +79,7 @@ type Machine struct {
 // journal and independent site observations. Never source it from user status.
 // Revision covers all fields and every original; it must survive restart.
 type Snapshot struct {
+	JournalRevision                                          string
 	Target                                                   approval.Target
 	Owner                                                    webhook.RequestOwner
 	Binding                                                  lease.Binding
@@ -102,6 +103,7 @@ type Work struct {
 }
 
 type Source interface {
+	RecordHandoff(context.Context, Snapshot) error
 	Observe(context.Context, approval.Target) (Snapshot, error)
 	Apply(context.Context, Work) error
 }

@@ -21,6 +21,8 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
@@ -36,8 +38,9 @@ type Store struct {
 }
 
 const (
-	label  = "infrastructure.cluster.x-k8s.io/gateway-site"
-	prefix = "capz-lease-"
+	label     = "infrastructure.cluster.x-k8s.io/gateway-site"
+	prefix    = "capz-lease-"
+	targetKey = "target"
 )
 
 func key(v any) string {
@@ -57,7 +60,7 @@ func (s Store) Begin(ctx context.Context, ref Ref, t Target) error {
 	immutable := true
 	pending := corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Namespace: s.Namespace, Name: prefix + ref.ID, Labels: map[string]string{label: key(ref.Site)[:48]}},
-		Immutable:  &immutable, Data: map[string]string{"site": key(ref.Site), "target": key(t)},
+		Immutable:  &immutable, Data: map[string]string{"site": key(ref.Site), targetKey: key(t)},
 	}
 	if s.API.Create(ctx, &pending) != nil {
 		return ErrDenied
@@ -82,29 +85,89 @@ func (s Store) Claim(ctx context.Context, ref Ref, t Target) error {
 		return ErrDenied
 	}
 	row, err := s.pending(ctx, ref)
-	if err != nil || row.Data["target"] != key(t) || row.DeletionTimestamp != nil {
+	if err != nil || row.Data[targetKey] != key(t) || row.DeletionTimestamp != nil {
 		return ErrDenied
 	}
-	// The key intentionally excludes lease, secret revision, policy and user.
-	// Renegotiation or a restart must not license another copy of a write.
-	scope := key([]string{string(ref.Site.Scope.Platform), ref.Site.Scope.ConnectionID, ref.Site.Scope.Project, ref.Site.AccountUUID})
-	if s.tombstone(ctx, ref, t, key([]string{scope, "operation", t.OperationID})) != nil {
-		return ErrDenied
-	}
-	// Neither reusing an operation ID on another VM nor changing the create
-	// ID on the same VM is safe after an uncertain gateway response.
-	if t.Action == CreateVM {
-		return s.tombstone(ctx, ref, t, key([]string{scope, "create", t.Create.Binding.VMUUID}))
+	for _, name := range claimNames(ref.Site, t) {
+		claim := tombstone(s.Namespace, name, map[string]string{targetKey: key(t), "ref": ref.ID})
+		if s.API.Create(ctx, claim) != nil {
+			return ErrDenied
+		}
 	}
 	return nil
 }
 
-func (s Store) tombstone(ctx context.Context, ref Ref, t Target, id string) error {
+// Dispatch and cancellation must compete for exactly the same immutable keys.
+// Neither a new lease nor a different operation on the same VM can bypass them.
+func claimNames(site Site, t Target) []string {
+	scope := key([]string{string(site.Scope.Platform), site.Scope.ConnectionID, site.Scope.Project, site.AccountUUID})
+	names := []string{"capz-claimed-" + key([]string{scope, "operation", t.OperationID})}
+	if t.Action == CreateVM {
+		names = append(names, "capz-claimed-"+key([]string{scope, "create", t.Create.Binding.VMUUID}))
+	}
+	return names
+}
+
+// PowerUnclaimed checks pending and durable rows in one snapshot of the
+// original protected journal. Only use in the same invocation, with a
+// synchronous pre-Claim refusal and the original maintenance CAS fence.
+// Absence alone cannot authorize replay after a timeout or restart.
+func (cl *Client) PowerUnclaimed(ctx context.Context, t Target) bool {
+	if cl == nil || ctx.Err() != nil || !cl.site.valid() ||
+		(t.Action != StopVM && t.Action != StartVM) || !t.valid(cl.site.Scope) {
+		return false
+	}
+	s, ok := cl.journal.(Store)
+	if !ok || s.API == nil || s.Namespace == "" || s.Namespace == cl.site.Scope.Namespace {
+		return false
+	}
+	var rows corev1.ConfigMapList
+	if s.API.List(ctx, &rows, client.InNamespace(s.Namespace)) != nil || rows.Continue != "" {
+		return false
+	}
+	want, target := claimNames(cl.site, t)[0], key(t)
+	for i := range rows.Items {
+		r := &rows.Items[i]
+		if r.Name == want || r.Data[targetKey] == target ||
+			strings.HasPrefix(r.Name, prefix) && r.Data[targetKey] == "" {
+			return false
+		}
+	}
+	return ctx.Err() == nil
+}
+
+func tombstone(namespace, name string, data map[string]string) *corev1.ConfigMap {
 	immutable := true
-	claim := corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: s.Namespace, Name: "capz-claimed-" + id},
-		Immutable: &immutable, Data: map[string]string{"target": key(t), "ref": ref.ID}}
-	if s.API.Create(ctx, &claim) != nil {
+	return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name}, Immutable: &immutable, Data: data}
+}
+
+// FenceCreate permanently prevents a late dispatch. A partial cancellation can
+// resume, but an existing dispatcher claim (even before activation) blocks it.
+func (s Store) FenceCreate(ctx context.Context, site Site, t Target) error {
+	return s.checkFence(ctx, site, t, true)
+}
+
+// CreateFenced verifies both seals without changing the journal.
+func (s Store) CreateFenced(ctx context.Context, site Site, t Target) bool {
+	return s.checkFence(ctx, site, t, false) == nil
+}
+
+func (s Store) checkFence(ctx context.Context, site Site, t Target, write bool) error {
+	if s.API == nil || s.Namespace == "" || s.Namespace == site.Scope.Namespace || !site.valid() || !t.valid(site.Scope) || t.Action != CreateVM {
 		return ErrDenied
+	}
+	data := map[string]string{targetKey: key(t), "cancelled": key(site)}
+	for _, name := range claimNames(site, t) {
+		k := client.ObjectKey{Namespace: s.Namespace, Name: name}
+		if write {
+			if err := s.API.Create(ctx, tombstone(s.Namespace, name, maps.Clone(data))); err != nil && !kerrors.IsAlreadyExists(err) {
+				return ErrDenied
+			}
+		}
+		var row corev1.ConfigMap
+		if s.API.Get(ctx, k, &row) != nil || client.ObjectKeyFromObject(&row) != k || row.UID == "" || row.ResourceVersion == "" || row.DeletionTimestamp != nil || row.Immutable == nil || !*row.Immutable || len(row.BinaryData) != 0 || !maps.Equal(row.Data, data) {
+			return ErrDenied
+		}
 	}
 	return nil
 }

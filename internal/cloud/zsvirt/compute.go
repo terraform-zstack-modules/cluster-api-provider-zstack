@@ -81,26 +81,36 @@ func (s *session) owner(ctx context.Context, b c.Binding) c.Reason {
 }
 
 func (s *session) LookupVM(ctx context.Context, b c.Binding) ([]c.Instance, c.Reason) {
+	rows, _, reason := s.lookupVM(ctx, b, "")
+	return rows, reason
+}
+
+// Only a site power read may opt into one exact transitional state.
+// The UUID, project and protected owner must match before reporting it.
+func (s *session) lookupVM(ctx context.Context, b c.Binding, transition string) ([]c.Instance, bool, c.Reason) {
 	if b.Scope != s.scope || b.Scope != s.caps.Scope {
-		return nil, c.ScopeMismatch
+		return nil, false, c.ScopeMismatch
 	}
 	if !validBinding(b) {
-		return nil, c.InvalidRequest
+		return nil, false, c.InvalidRequest
 	}
 	vms, reason := query[vmRow](ctx, s, vmPath, "uuid="+b.VMUUID)
 	if reason != c.NoFailure {
-		return nil, reason
+		return nil, false, reason
 	}
 	if len(vms) == 0 {
-		return nil, c.NotFound
+		return nil, false, c.NotFound
 	}
 	if len(vms) != 1 || vms[0].UUID != b.VMUUID {
-		return nil, c.Conflict
+		return nil, false, c.Conflict
 	}
 	if reason = s.owner(ctx, b); reason != c.NoFailure {
-		return nil, reason
+		return nil, false, reason
 	}
 	vm := vms[0]
+	if transition != "" && vm.State == transition {
+		return nil, true, c.NoFailure
+	}
 	instance := c.Instance{Binding: b, Protected: true}
 	switch vm.State {
 	case "Running":
@@ -111,7 +121,7 @@ func (s *session) LookupVM(ctx context.Context, b c.Binding) ([]c.Instance, c.Re
 	case "Destroyed":
 		instance.State = c.InRecycleBin
 	default:
-		return nil, c.Unsupported
+		return nil, false, c.Unsupported
 	}
 	for _, nic := range vm.VmNics {
 		if nic.VmInstanceUuid != b.VMUUID || nic.L3NetworkUuid != s.caps.NetworkID || nic.Ip == "" {
@@ -119,11 +129,11 @@ func (s *session) LookupVM(ctx context.Context, b c.Binding) ([]c.Instance, c.Re
 		}
 		addr, err := netip.ParseAddr(nic.Ip)
 		if err != nil || !addr.IsGlobalUnicast() || addr.Zone() != "" {
-			return nil, c.InvalidResponse
+			return nil, false, c.InvalidResponse
 		}
 		instance.Addresses = append(instance.Addresses, addr.String())
 	}
-	return []c.Instance{instance}, c.NoFailure
+	return []c.Instance{instance}, false, c.NoFailure
 }
 
 func validOperation(op c.Operation) bool {

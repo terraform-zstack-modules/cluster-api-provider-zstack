@@ -22,9 +22,11 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	infra "github.com/terraform-zstack-modules/cluster-api-provider-zstack/api/v1alpha1"
 	r "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/retirement"
 	c "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/contracts"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/identity"
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/vm"
 )
 
 var _ r.Source = Controller{}
@@ -33,6 +35,12 @@ func (a Controller) Apply(ctx context.Context, w r.Work) error {
 	f, err := a.observe(ctx, w.Target)
 	if err != nil || w.Revision == "" || w.Revision != f.Revision {
 		return r.ErrDenied
+	}
+	if f.seal != nil {
+		if w.Phase != r.Fence || w.Original != (r.Original{}) {
+			return r.ErrDenied
+		}
+		return a.sealCreate(ctx, f)
 	}
 	if w.Phase == r.Fence && !f.Fenced && hooked(f.rows) {
 		return a.finishHooks(ctx, f)
@@ -170,4 +178,45 @@ func (a Controller) clear(ctx context.Context, f *frame, m r.Machine) error {
 	}
 	// Guest residue requires fresh attestation. Never repeat the tag write.
 	return a.Guest.Publish(ctx, m.Target)
+}
+
+func (a Controller) sealCreate(ctx context.Context, f *frame) error {
+	target := createTarget(f.Binding, f.seal.Create)
+	if !time.Now().Before(f.ValidUntil) || f.journal.FenceCreate(ctx, a.Site, target) != nil {
+		return r.ErrUnknown
+	}
+	// A pre-existing rejection needs no machine patch. The next observation
+	// still has to validate the seals before treating it as unsubmitted.
+	rec, err := vm.ReadCreateRecord(f.seal.z)
+	if err != nil {
+		return r.ErrDenied
+	}
+	if rec.State == vm.Rejected {
+		return nil
+	}
+	next, err := a.observe(ctx, f.Target)
+	if err != nil || next.seal == nil || next.Revision != f.Revision || !next.journal.CreateFenced(ctx, a.Site, target) || !time.Now().Before(next.ValidUntil) {
+		return r.ErrUnknown
+	}
+	return a.rejectCreate(ctx, *next.seal)
+}
+
+// rejectCreate runs only after the Gateway has durably excluded dispatch.
+// Keep the finalizer and original intent for normal CAPI deletion.
+func (a Controller) rejectCreate(ctx context.Context, o original) error {
+	rec, err := vm.ReadCreateRecord(o.z)
+	if err != nil || rec.Intent.Operation != o.Create || rec.State != vm.Claimed || !sealCandidate(o.z, rec) || o.z.DeletionTimestamp != nil {
+		return r.ErrDenied
+	}
+	rec.State, rec.Delivery = vm.Rejected, vm.DeliveryVersion{}
+	raw, err := vm.EncodeCreateRecord(rec)
+	if err != nil {
+		return r.ErrDenied
+	}
+	obj := o.z.DeepCopy()
+	obj.Annotations[infra.CreateJournalAnnotation] = raw
+	if a.API.Patch(ctx, obj, client.MergeFromWithOptions(o.z, client.MergeFromWithOptimisticLock{})) != nil {
+		return r.ErrUnknown
+	}
+	return nil
 }

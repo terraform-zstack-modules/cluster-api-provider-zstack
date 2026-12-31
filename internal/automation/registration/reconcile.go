@@ -19,6 +19,7 @@ package registration
 import (
 	"context"
 	"maps"
+	"reflect"
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
@@ -248,38 +249,63 @@ func (r Reconciler) publish(ctx context.Context, p *approval.Plan, l lease.Lease
 // CurrentPublication is wired to registration.Store.CurrentPublication by
 // the management controller. Never use the mounted revision as live approval.
 func (r Reconciler) CurrentPublication(ctx context.Context, uid, revision string) bool {
+	_, _, ok := r.CurrentPlan(ctx, uid, revision)
+	return ok
+}
+
+// CurrentPlan returns the exact plan and lease checked against a fresh
+// publication. The caller must not cache them across reconciliations.
+func (r Reconciler) CurrentPlan(ctx context.Context, uid, revision string) (*approval.Plan, lease.Lease, bool) {
+	return r.currentPlan(ctx, uid, revision, nil)
+}
+
+// CurrentPlanFor requires the full original record read by the caller, not
+// just the projection revision. Both checks below use fresh protected reads.
+func (r Reconciler) CurrentPlanFor(ctx context.Context, original History) (*approval.Plan, lease.Lease, bool) {
+	return r.currentPlan(ctx, string(original.Target.UID), original.Revision, &original)
+}
+
+func (r Reconciler) currentPlan(ctx context.Context, uid, revision string, original *History) (*approval.Plan, lease.Lease, bool) {
 	v, err := r.load(ctx)
 	if err != nil || revision == "" {
-		return false
+		return nil, lease.Lease{}, false
 	}
 	h, ok := v.records[types.UID(uid)]
-	if !ok || h.Revision != revision || !time.Now().Before(h.Until) {
-		return false
+	if !ok || h.Revision != revision || !time.Now().Before(h.Until) || original != nil && !reflect.DeepEqual(*original, h) {
+		return nil, lease.Lease{}, false
 	}
-	p, err := r.Resolver.Prepare(ctx, h.Target)
-	if err != nil {
-		return false
-	}
-	l, err := r.manager().Current(ctx, p)
-	if err != nil || l.ClusterUID != h.ClusterUID || l.InfrastructureUID != h.InfrastructureUID || l.Declaration != h.Declaration {
-		return false
-	}
-	p, err = r.Resolver.ForSubmission(ctx, p, l.Approval())
+	var l lease.Lease
+	p, err := r.Resolver.Published(ctx, h.Target, func(plan *approval.Plan) (delivery.EndpointApproval, error) {
+		live, e := r.manager().Current(ctx, plan)
+		if e != nil || live.ClusterUID == "" || live.InfrastructureUID == "" || live.ClusterUID != h.ClusterUID || live.InfrastructureUID != h.InfrastructureUID || live.Declaration != h.Declaration {
+			return delivery.EndpointApproval{}, ErrOwner
+		}
+		l = live
+		return live.Approval(), nil
+	})
 	if err != nil || !h.matches(p, l) {
-		return false
+		return nil, lease.Lease{}, false
 	}
 	permit, err := r.check(ctx, p, l)
 	if err != nil || permit.Binding != h.Binding || permit.ApprovalID != h.ApprovalID || permit.ValidUntil.Before(h.Until) {
-		return false
+		return nil, lease.Lease{}, false
+	}
+	// check re-read the exact lease after resolving the permit. Fence the
+	// site and original publication here so callers need no third lease read.
+	if r.Resolver.CheckCurrent(ctx, p) != nil {
+		return nil, lease.Lease{}, false
 	}
 	latest, err := r.load(ctx)
-	if err != nil || latest.records[h.Target.UID].Revision != revision || p.PublicationUntil.Before(h.Until) || !time.Now().Before(p.Approvals.ValidUntil) {
-		return false
+	if err != nil || !reflect.DeepEqual(latest.records[h.Target.UID], h) || p.PublicationUntil.Before(h.Until) || !time.Now().Before(p.Approvals.ValidUntil) {
+		return nil, lease.Lease{}, false
 	}
 	// A refreshed CAPZ scan, SDK or site policy can invalidate a previously
 	// released record without changing the Secret carrying the login.
 	row := project(p, l, permit)
 	row.ValidUntil = h.Until
 	_, current, err := reg.MergeProjection(latest.secret.Data[documentKey], string(h.ClusterUID), revision, &row)
-	return err == nil && current == revision
+	if err != nil || current != revision || !time.Now().Before(h.Until) || !time.Now().Before(p.Approvals.ValidUntil) || ctx.Err() != nil {
+		return nil, lease.Lease{}, false
+	}
+	return p, l, true
 }

@@ -18,6 +18,7 @@ package orchestrator
 
 import (
 	"context"
+	"time"
 
 	"k8s.io/apimachinery/pkg/types"
 
@@ -61,13 +62,12 @@ func (s Prepared) load(ctx context.Context, uid types.UID) (Binding, error) {
 	if generation == 0 {
 		l, err = s.Lease.Retiring(ctx, ref)
 	} else {
-		p, err = reg.Resolver.Prepare(ctx, ref)
-		if err != nil || p.Generation != generation || !reg.CurrentPublication(ctx, string(uid), h.Revision) {
+		// CurrentPlanFor verifies the endpoint lease after the permit and
+		// re-reads the original protected record after the final site check.
+		var ok bool
+		p, l, ok = reg.CurrentPlanFor(ctx, h)
+		if !ok || p.Target != ref || p.Generation != generation || !time.Now().Before(h.Until) || ctx.Err() != nil {
 			return Binding{}, errChanged
-		}
-		l, err = s.Lease.Current(ctx, p)
-		if err == nil {
-			p, err = reg.Resolver.ForSubmission(ctx, p, l.Approval())
 		}
 	}
 	if err != nil || l.RequestUID != uid || l.ClusterUID != h.ClusterUID || l.InfrastructureUID != h.InfrastructureUID || l.Declaration != h.Declaration || l.Frontend != h.Frontend {

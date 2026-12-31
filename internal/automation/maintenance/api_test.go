@@ -31,6 +31,7 @@ import (
 	infra "github.com/terraform-zstack-modules/cluster-api-provider-zstack/api/v1alpha1"
 	gw "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/gateway"
 	c "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/contracts"
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/controller"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/vm"
 )
 
@@ -90,17 +91,20 @@ func TestAPIFences(t *testing.T) {
 	must(api.Create(ctx, obj))
 	target.Subject.MachineInfrastructureUID = obj.UID
 	first.API = api
-	if first.signed(ctx, target) {
+	if first.signed(ctx, target, id(51)) {
 		t.Fatal("missing controller acceptance")
 	}
-	cond := metav1.Condition{Type: "BootstrapCleanupComplete", Status: metav1.ConditionTrue, Reason: vm.CleanupConfirmed, ObservedGeneration: obj.Generation, LastTransitionTime: metav1.NewTime(time.Now())}
+	cond := metav1.Condition{Type: "BootstrapCleanupComplete", Status: metav1.ConditionTrue, Reason: vm.CleanupConfirmed, Message: controller.CleanupReceipt(obj.UID, target.Subject.NodeUID, id(51)), ObservedGeneration: obj.Generation, LastTransitionTime: metav1.NewTime(time.Now())}
 	obj.Status.Conditions = []metav1.Condition{cond}
 	must(api.Status().Update(ctx, obj))
-	if !first.signed(ctx, target) {
+	if !first.signed(ctx, target, id(51)) {
 		t.Fatal("current status rejected")
 	}
+	if first.signed(ctx, target, id(52)) {
+		t.Fatal("controller receipt for another audit accepted")
+	}
 	target.Subject.NodeUID = "new"
-	if first.signed(ctx, target) {
+	if first.signed(ctx, target, id(51)) {
 		t.Fatal("foreign Node accepted")
 	}
 }

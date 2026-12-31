@@ -124,3 +124,43 @@ func TestLateReceiptOnlyCompletesPinnedIssuance(t *testing.T) {
 		t.Fatal("lost lineage")
 	}
 }
+
+func TestPendingCloudEvidenceRecoversOnlyOriginalVM(t *testing.T) {
+	f := startFixture(t, c.Cloud)
+	create := permit(f.auth, command(f.auth))
+	create.MachineInfrastructureUID = id(9)
+	cm := &core.ConfigMap{ObjectMeta: meta.ObjectMeta{Namespace: siteNS, Name: EvidenceName, UID: "cloud-evidence"}}
+	api := fake.NewClientBuilder().WithObjects(cm).Build()
+	p := Platform{EvidenceUID: cm.UID, API: api}
+	p.Access.Registration.Credential.Namespace = cm.Namespace
+	ctx := t.Context()
+	proof := issued{staging: true, digest: [32]byte{5}}
+	if p.remember(ctx, create, Result{Outcome: c.Unknown}, proof) != nil {
+		t.Fatal("missing initial claim")
+	}
+	proof.staging = false
+	job := id(82)
+	if p.remember(ctx, create, Result{Outcome: c.Accepted, TaskID: job}, proof) != nil {
+		t.Fatal("lost submission")
+	}
+	rows, err := ReadEvidence(ctx, api, client.ObjectKeyFromObject(cm), cm.UID)
+	if err != nil || len(rows) != 1 || !rows[0].PendingCreate(create, job) || rows[0].PendingCreate(create, id(83)) {
+		t.Fatal("task mismatch")
+	}
+	read := create
+	read.Target.Action, read.Target.ReadOf = ReadOriginal, CreateVM
+	proof.tag, proof.root = id(31), id(32)
+	vm := &c.Instance{Binding: create.Target.Create.Binding, State: c.Present}
+	result := Result{Outcome: c.Completed, Instance: vm}
+	if p.remember(ctx, read, result, proof) == nil {
+		t.Fatal("unprotected VM promoted")
+	}
+	vm.Protected = true
+	if p.remember(ctx, read, result, proof) != nil {
+		t.Fatal("could not recover original")
+	}
+	rows, err = ReadEvidence(ctx, api, client.ObjectKeyFromObject(cm), cm.UID)
+	if err != nil || len(rows) != 1 || rows[0].Outcome != c.Completed || rows[0].TaskID != job || rows[0].RootUUID != proof.root || rows[0].TagUUID != proof.tag || rows[0].PendingCreate(create, job) {
+		t.Fatal("lost original task, root or tag")
+	}
+}

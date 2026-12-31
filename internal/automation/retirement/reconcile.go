@@ -281,6 +281,19 @@ func (r Reconciler) prepare(ctx context.Context, a *attempt) (Phase, error) {
 			return Collect, nil
 		}
 	}
+	// The ledger CAS advances the snapshot revision. It must follow current,
+	// never precede it. The subsequent delete is still pinned to the CAPI RV.
+	if err := r.Source.RecordHandoff(ctx, a.Snapshot); err != nil {
+		return Delete, err
+	}
+	for _, m := range a.Machines {
+		if !m.NeverSubmitted && m.Inventory.State != c.InRecycleBin && !HandoffReady(m.Evidence, a.ValidUntil) {
+			return Collect, nil
+		}
+	}
+	if ctx.Err() != nil || !time.Now().Before(a.ValidUntil) {
+		return Delete, ErrDenied
+	}
 	obj := &a.cluster
 	if r.API.Delete(ctx, obj, client.Preconditions{UID: &obj.UID, ResourceVersion: &obj.ResourceVersion}) != nil {
 		return Delete, ErrUnknown

@@ -134,7 +134,7 @@ func (a Controller) Shrink(ctx context.Context, p *approval.Plan, l lease.Lease,
 	if a.API.Get(ctx, client.ObjectKey{Namespace: l.Namespace, Name: l.Name + "-workers"}, &md) != nil || md.UID != h.Objects["MachineDeployment/"+l.Name+"-workers"] || md.Spec.Replicas == nil || md.DeletionTimestamp != nil {
 		return false, r.ErrDenied
 	}
-	rows, err := a.originals(ctx, l.Binding, h)
+	rows, err := a.originals(ctx, l.Binding, h, nil)
 	if err != nil {
 		return false, err
 	}
@@ -195,6 +195,12 @@ func (a Controller) releaseWorker(ctx context.Context, l lease.Lease, h reg.Hist
 		return a.Guest.Publish(ctx, t)
 	}
 	if !archived(*pair, o, rec, &r.Machine{}) {
+		return r.ErrDenied
+	}
+	if err := a.seal(ctx, f, []proof{{o: o, pair: pair, scale: true}}); err != nil {
+		return err
+	}
+	if !r.HandoffReady(pair, w.Closes) || ctx.Err() != nil {
 		return r.ErrDenied
 	}
 	return hook(ctx, a.API, o.machine, false)

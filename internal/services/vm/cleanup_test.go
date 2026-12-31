@@ -80,6 +80,46 @@ func TestCleanupRequiresFreshBinding(t *testing.T) {
 			t.Error(name)
 		}
 	}
+	t.Run("withdrawn before removal", func(t *testing.T) {
+		p := &cleanupProbe{observation: observed, actionErr: ErrRemovalNotAttempted}
+		service := BootstrapCleanup{Channel: p, Check: func(context.Context) bool { return true }}
+		if got := service.Reconcile(t.Context(), record, observed.NodeUID, false); got != CleanupUnverified || len(p.actions) != 1 {
+			t.Fatalf("local refusal reported as a write: %s", got)
+		}
+		p.actionErr = errors.Join(ErrRemovalNotAttempted, context.DeadlineExceeded)
+		if got := service.Reconcile(t.Context(), record, observed.NodeUID, false); got != CleanupFailed {
+			t.Fatalf("lost result classified as preflight: %s", got)
+		}
+		p.actionErr = ErrRemovalNotAttempted
+		p.observation.DeliveryStopped, p.observation.Isolated = true, true
+		if got := service.Reconcile(t.Context(), record, observed.NodeUID, true); got != CleanupFailed {
+			t.Fatalf("cancellation classification changed: %s", got)
+		}
+	})
+	t.Run("approved maintenance", func(t *testing.T) {
+		p := &cleanupProbe{observation: observed, actionErr: errors.New(sentinel)}
+		e := &p.observation
+		e.Platform, e.AwaitingStopStart = CopyUnreadable, true
+		service := BootstrapCleanup{Channel: p, Check: func(context.Context) bool { return true }}
+		for range 2 {
+			if got := service.Reconcile(t.Context(), record, e.NodeUID, false); got != CleanupPending || len(p.actions) != 0 {
+				t.Fatalf("guest still readable: got %s, actions %v", got, p.actions)
+			}
+		}
+		e.Guest, e.AwaitingStopStart = CopyUnreadable, false
+		if got := service.Reconcile(t.Context(), record, e.NodeUID, false); got != CleanupConfirmed || len(p.actions) != 0 {
+			t.Fatalf("both channels absent: got %s, actions %v", got, p.actions)
+		}
+	})
+	t.Run("cancellation has no stop authorization", func(t *testing.T) {
+		p := &cleanupProbe{observation: observed, actionErr: errors.New(sentinel)}
+		e := &p.observation
+		e.Platform, e.Isolated, e.DeliveryStopped, e.AwaitingStopStart = CopyUnreadable, true, true, true
+		service := BootstrapCleanup{Channel: p, Check: func(context.Context) bool { return true }}
+		if got := service.Reconcile(t.Context(), record, e.NodeUID, true); got != CleanupFailed || len(p.actions) != 1 {
+			t.Fatalf("cancellation incorrectly relied on maintenance: %s", got)
+		}
+	})
 	for _, failure := range []BootstrapOutcome{BootstrapFailed, BootstrapCredentialExpired} {
 		p := &cleanupProbe{observation: observed}
 		e := &p.observation

@@ -83,6 +83,7 @@ type Inventory struct {
 
 // Result is a bounded projection. No RAW SDK responses or bearer material.
 type Result struct {
+	PowerPending  bool   `json:"PowerPending,omitempty"`
 	CatalogSHA256 string `json:"CatalogSHA256,omitempty"`
 	Outcome       c.Outcome
 	Reason        c.Reason
@@ -102,7 +103,7 @@ func (cl *Client) Execute(ctx context.Context, q Command) (Result, error) {
 		return Result{}, ErrDenied
 	}
 	var out Result
-	err := cl.With(ctx, q.Target, func(ctx context.Context, ref Ref, _ Target) error {
+	err := cl.with(ctx, q.Target, func(ctx context.Context, ref Ref, _ Target) error {
 		var nonce [16]byte
 		_, _ = rand.Read(nonce[:])
 		msg := request{Version: protocol, Method: execute, Nonce: hex.EncodeToString(nonce[:]), Ref: ref, Command: &q}
@@ -111,19 +112,42 @@ func (cl *Client) Execute(ctx context.Context, q Command) (Result, error) {
 		if err != nil || len(raw) > maxBody {
 			return ErrDenied
 		}
-		r, err := cl.issuer.post(ctx, raw, true)
+		r, err := cl.issuer.post(ctx, raw)
 		if err != nil || !r.matches(msg) || !r.Result.recycleMatches(q.Target) {
 			return ErrUncertain
 		}
 		out = *r.Result
 		return nil
 	})
+	// with has completed all deferred revocation, inspection and Finish
+	// checks. Never infer non-dispatch from a remote error or failed Claim.
+	if err == errCreateActivated {
+		if out == (Result{}) && cl.createUnclaimed(ctx, q.Target) {
+			return Result{}, ErrCreateNotDispatched
+		}
+		return Result{}, ErrDenied
+	}
+	if err == errRemovalBeforeClaim {
+		if out == (Result{}) && cl.removalUnclaimed(ctx, q.Target) {
+			return Result{}, ErrRemovalNotDispatched
+		}
+		return Result{}, ErrDenied
+	}
+	if err == errPowerBeforeClaim {
+		if out == (Result{}) && cl.PowerUnclaimed(ctx, q.Target) {
+			return Result{}, ErrPowerNotDispatched
+		}
+		return Result{}, ErrDenied
+	}
 	return out, err
 }
 
 // A job response or an ordinary VM lookup must never stand in for a disk
 // inspection. Older gateways omit this projection and fail closed here.
 func (r Result) recycleMatches(t Target) bool {
+	if r.PowerPending {
+		return t.Action == ReadOriginal && power(t) && t.TaskID == "" && r == (Result{PowerPending: true})
+	}
 	if t.Action == ResolveCatalog {
 		return valid(digest, r.CatalogSHA256) && r == (Result{Outcome: c.Completed, CatalogSHA256: r.CatalogSHA256})
 	}

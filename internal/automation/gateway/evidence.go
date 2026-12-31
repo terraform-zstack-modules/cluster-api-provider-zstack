@@ -53,6 +53,16 @@ type Evidence struct {
 	ObservedAt                        time.Time
 }
 
+// PendingCreate matches the protected initial receipt, including the Cloud
+// task number which cannot be queried from a different platform session.
+func (e Evidence) PendingCreate(p Permit, task string) bool {
+	t := p.Target
+	return t.Action == CreateVM && e.Outcome == c.Accepted && valid(compact, task) && e.TaskID == task &&
+		e.Create == t.Create && e.Site == p.Site && e.RequestUID == t.RequestUID && e.InfrastructureUID == t.InfrastructureUID &&
+		e.MachineInfrastructureUID == p.MachineInfrastructureUID && e.PoolUID == p.PoolUID && e.ImageID == p.ImageID && e.NetworkID == p.NetworkID &&
+		e.TagDigest != ([32]byte{}) && e.Retirement == nil && e.Recycle == nil
+}
+
 func readEvidence(ctx context.Context, api client.Reader, key client.ObjectKey, uid types.UID) (*core.ConfigMap, error) {
 	var cm core.ConfigMap
 	if api == nil || uid == "" || key.Namespace == "" || key.Name != EvidenceName || api.Get(ctx, key, &cm) != nil || cm.UID != uid || cm.DeletionTimestamp != nil || cm.ResourceVersion == "" {
@@ -280,15 +290,29 @@ func powerProof(v Evidence, t Target, r Result) (Evidence, error) {
 		proof = &v.Start
 	}
 	if !read {
-		if proof.Target != (Target{}) || (r.Outcome != c.Completed && r.Outcome != c.Accepted) || (r.Outcome == c.Accepted && r.TaskID == "") || (v.Site.Scope.Platform == c.ZSvirt && r.TaskID != "" && r.TaskID != t.OperationID) {
+		if r.PowerPending || proof.Target != (Target{}) || (r.Outcome != c.Completed && r.Outcome != c.Accepted) || (r.Outcome == c.Accepted && r.TaskID == "") || (v.Site.Scope.Platform == c.ZSvirt && r.TaskID != "" && r.TaskID != t.OperationID) {
 			return Evidence{}, ErrDenied
 		}
 		*proof = PowerEvidence{Target: t, TaskID: r.TaskID, SessionRevoked: true}
 		return v, nil
 	}
 	i := r.Instance
-	if proof.Target != original || !proof.SessionRevoked || r.Outcome != c.Completed || i == nil || !i.Protected || i.Binding != v.Create.Binding || i.State != c.Present || i.Running != (original.Action == StartVM) {
+	if proof.Target != original || !proof.SessionRevoked {
 		return Evidence{}, ErrDenied
+	}
+	// A scoped read can succeed before the original command takes effect.
+	// Keep the original claim and task, never manufacture or regress a receipt.
+	if !proof.Completed && r == (Result{PowerPending: true}) {
+		return v, nil
+	}
+	if i == nil || r != (Result{Outcome: c.Completed, Instance: i}) || !i.Protected || i.Binding != v.Create.Binding || i.State != c.Present {
+		return Evidence{}, ErrDenied
+	}
+	if i.Running != (original.Action == StartVM) {
+		if proof.Completed {
+			return Evidence{}, ErrDenied
+		}
+		return v, nil
 	}
 	proof.PowerState = "Stopped"
 	if i.Running {

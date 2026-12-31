@@ -56,7 +56,7 @@ type Controller struct {
 	Site                                                      g.Site
 	CleanupUID, MaintenanceUID, EvidenceUID, GuestEvidenceUID types.UID
 	Workload                                                  func(context.Context, *approval.Plan, lease.Lease, registration.History) (cni.Plan, cni.Authority, error)
-	Probe                                                     func(context.Context, *approval.Plan, lease.Lease, registration.History) (readiness.State, error)
+	Probe                                                     func(context.Context, *approval.Plan, lease.Lease, registration.History, time.Time, bool) (readiness.State, time.Time, error)
 	Cancellation                                              func(context.Context, nv.Target) (bool, bool, error)
 	Load                                                      func(context.Context, types.UID) (*approval.Plan, lease.Lease, registration.History, error)
 }

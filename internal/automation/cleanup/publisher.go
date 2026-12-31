@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	infra "github.com/terraform-zstack-modules/cluster-api-provider-zstack/api/v1alpha1"
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/attestation"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/attestation/wire"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/hostverify"
 	nv "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/nodeverify"
@@ -200,6 +201,9 @@ func (p Publisher) publish(ctx context.Context, t nv.Target, collect func(contex
 	start := time.Now()
 	o, err := collect(ctx, t)
 	if err != nil {
+		if cause := Failure(err); cause != nil {
+			return errors.Join(ErrUnknown, cause)
+		}
 		return ErrUnknown
 	}
 	files, err := policy.files(ticket, o, start)
@@ -207,4 +211,15 @@ func (p Publisher) publish(ctx context.Context, t nv.Target, collect func(contex
 		return err
 	}
 	return p.change(ctx, policy, ticket, &files)
+}
+
+// Failure discards arbitrary error text and returns only a fixed public
+// classification. The diagnostic is never evidence of cleanup or authority.
+func Failure(err error) error {
+	for _, known := range []error{attestation.ErrBinding, attestation.ErrGrant, attestation.ErrGuest, attestation.ErrPlatform, attestation.ErrBusy, attestation.ErrReplay, ErrConflict, ErrCapacity, ErrDenied, ErrUnknown} {
+		if errors.Is(err, known) {
+			return known
+		}
+	}
+	return nil
 }

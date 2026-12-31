@@ -55,9 +55,15 @@ type fixture struct {
 	calls          atomic.Int32
 	badInspect     atomic.Bool
 	lostActivation atomic.Bool
+	requestHook    func(request) bool
 }
 
 func startFixture(t *testing.T, platform c.Platform) *fixture {
+	t.Helper()
+	return startFixtureWithHook(t, platform, nil)
+}
+
+func startFixtureWithHook(t *testing.T, platform c.Platform, hook func(request) bool) *fixture {
 	t.Helper()
 	scope := c.Scope{Namespace: "team", Platform: platform, Project: "project", ConnectionID: uid(1)}
 	site := Site{Scope: scope, AccountUUID: id(2), PrincipalUUID: id(3), AccountType: "SubUser"}
@@ -71,6 +77,7 @@ func startFixture(t *testing.T, platform c.Platform) *fixture {
 		LogValidUntil: time.Now().UTC().Add(10 * time.Minute), Capabilities: c.Allowed,
 		Binding: webhook.SiteBinding{ConnectionID: scope.ConnectionID, PolicyUID: uid(11), PolicyGeneration: 1, CredentialResourceVersion: "2"}}
 	f := &fixture{auth: auth, store: Store{API: fake.NewClientBuilder().Build(), Namespace: "protected"}}
+	f.requestHook = hook
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(f.serve))
 	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
@@ -116,6 +123,10 @@ func (f *fixture) serve(w http.ResponseWriter, r *http.Request) {
 		raw, _ := json.Marshal(q.Proposal)
 		digest := sha256.Sum256(raw)
 		a.ProposalSHA256 = hex.EncodeToString(digest[:])
+	}
+	if f.requestHook != nil && !f.requestHook(q) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
 	}
 	switch q.Method {
 	case issue:
@@ -265,6 +276,97 @@ func TestRotationAndCancellation(t *testing.T) {
 	err := f.client(t).With(ctx, f.auth.Target, func(context.Context, Ref, Target) error { cancel(); return errors.New("sensitive") })
 	if err != ErrUncertain || f.active.Load() != 0 {
 		t.Fatal("dispatch uncertainty or cancellation")
+	}
+}
+
+func TestRecoverOriginalLoan(t *testing.T) {
+	for _, method := range []string{revoke, inspect} {
+		t.Run(method, func(t *testing.T) {
+			var calls, mismatch atomic.Int32
+			var original atomic.Value
+			f := startFixtureWithHook(t, c.Cloud, func(q request) bool {
+				if q.Method != revoke && q.Method != inspect {
+					return true
+				}
+				if q.Ref != original.Load() || q.Proposal != nil || q.Command != nil {
+					mismatch.Add(1)
+				}
+				return q.Method != method || calls.Add(1) > 1
+			})
+			sent := 0
+			err := f.client(t).With(t.Context(), f.auth.Target, func(_ context.Context, ref Ref, _ Target) error {
+				original.Store(ref)
+				sent++
+				return nil
+			})
+			rows, readErr := f.store.Pending(t.Context(), f.auth.Site)
+			if err != nil || readErr != nil || len(rows) != 0 || sent != 1 || mismatch.Load() != 0 ||
+				calls.Load() != 2 || f.calls.Load() != 5 || f.active.Load() != 0 {
+				t.Fatalf("recovery %v, calls=%d, sent=%d, pending=%d", err, f.calls.Load(), sent, len(rows))
+			}
+		})
+	}
+}
+
+func TestRecoverQueuedBehindDispatch(t *testing.T) {
+	for _, method := range []string{issue, activate, revoke, inspect} {
+		t.Run(method, func(t *testing.T) {
+			t.Parallel()
+			var calls atomic.Int32
+			f := startFixtureWithHook(t, c.ZSvirt, func(q request) bool {
+				if q.Method == method && calls.Add(1) == 1 {
+					time.Sleep(3200 * time.Millisecond)
+				}
+				return true
+			})
+			sent := 0
+			err := f.client(t).With(t.Context(), f.auth.Target, func(context.Context, Ref, Target) error {
+				sent++
+				return nil
+			})
+			if err != nil || calls.Load() != 1 || f.calls.Load() != 4 || sent != 1 {
+				t.Fatalf("serialized dispatch interrupted loan: %v, calls=%d, sent=%d", err, f.calls.Load(), sent)
+			}
+		})
+	}
+}
+
+func TestQueuedLoanKeepsOriginalDeadline(t *testing.T) {
+	for _, method := range []string{issue, activate} {
+		t.Run(method, func(t *testing.T) {
+			t.Parallel()
+			release := make(chan struct{})
+			var queued atomic.Int32
+			f := startFixtureWithHook(t, c.Cloud, func(q request) bool {
+				if q.Method != method {
+					return true
+				}
+				queued.Add(1)
+				<-release
+				return false
+			})
+			defer close(release)
+			client := f.client(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			if method == issue {
+				f.auth.ValidUntil = time.Now().UTC().Add(time.Second)
+			}
+			err := client.With(ctx, f.auth.Target, func(context.Context, Ref, Target) error {
+				t.Fatal("dispatched past original deadline")
+				return nil
+			})
+			rows, readErr := f.store.Pending(t.Context(), f.auth.Site)
+			if queued.Load() != 1 || readErr != nil || len(rows) != 0 {
+				t.Fatal("lost recovery or retried queued loan")
+			}
+			if method == issue && (err != ErrDenied || ctx.Err() != nil || time.Now().Before(f.auth.ValidUntil)) {
+				t.Fatal("authorization deadline not enforced")
+			}
+			if method == activate && (err != ErrUncertain || ctx.Err() != context.DeadlineExceeded) {
+				t.Fatal("caller deadline not enforced")
+			}
+		})
 	}
 }
 

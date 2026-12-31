@@ -125,6 +125,15 @@ func TestGatewayRBAC(t *testing.T) {
 			p.Access.CredentialUID, p.Access.CredentialVersion = creds.UID, creds.ResourceVersion
 			p.Access.CAUID, p.Access.CAVersion = ca.UID, ca.ResourceVersion
 			checkCatalogAccess(t, admin, server, probe, f, p, creds, false)
+			store := Store{API: probe, Namespace: probeNS}
+			ref := Ref{Site: f.auth.Site, ID: id(24)}
+			must(store.Begin(ctx, ref, f.auth.Target))
+			must(store.FenceCreate(ctx, ref.Site, f.auth.Target))
+			must(store.FenceCreate(ctx, ref.Site, f.auth.Target))
+			if !store.CreateFenced(ctx, ref.Site, f.auth.Target) || store.Claim(ctx, ref, f.auth.Target) == nil {
+				t.Fatal("late activation bypassed cancellation")
+			}
+			must(store.Finish(ctx, ref))
 			if upstream.logins.Load() != 1 || upstream.logouts.Load() != 1 || upstream.checks.Load() != 1 || upstream.writes.Load() != 0 {
 				t.Fatal("rotation or leak")
 			}

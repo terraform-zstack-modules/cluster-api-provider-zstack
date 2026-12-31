@@ -82,8 +82,7 @@ func (a Authority) Fence(ctx context.Context, h registration.History) error {
 			return errChanged
 		}
 	}
-	pending, err := a.Journal.Pending(ctx, a.Site)
-	if err != nil || len(pending) != 0 {
+	if !gateway.WaitForIdle(ctx, a.Journal, a.Site) {
 		return errChanged
 	}
 	live, err := a.policy(ctx)

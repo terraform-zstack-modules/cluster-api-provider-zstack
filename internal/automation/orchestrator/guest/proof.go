@@ -40,27 +40,19 @@ import (
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/vm"
 )
 
-type pendingReader interface {
-	Pending(context.Context, g.Site) ([]g.Ref, error)
-}
-
 func (f *frame) closed(ctx context.Context) bool {
-	var found bool
+	var reader g.PendingReader
 	for _, s := range f.Router.Sites {
 		if s.Site != f.Site {
 			continue
 		}
-		reader, ok := s.Journal.(pendingReader)
-		if !ok || found {
+		r, ok := s.Journal.(g.PendingReader)
+		if !ok || reader != nil {
 			return false
 		}
-		rows, err := reader.Pending(ctx, f.Site)
-		if err != nil || len(rows) != 0 {
-			return false
-		}
-		found = true
+		reader = r
 	}
-	return found && ctx.Err() == nil
+	return g.WaitForIdle(ctx, reader, f.Site)
 }
 
 // Only a connection refusal or the listener closing an established TLS
@@ -129,6 +121,10 @@ func (r Controller) Target(ctx context.Context, key client.ObjectKey) (nv.Target
 }
 
 func (r Controller) CleanupFiles(ctx context.Context, t nv.Target) (*reg.CleanupFiles, error) {
+	return r.cleanupFiles(ctx, t, r.Check(t))
+}
+
+func (r Controller) cleanupFiles(ctx context.Context, t nv.Target, check reg.ConfirmCleanup) (*reg.CleanupFiles, error) {
 	var secret core.Secret
 	if r.API == nil || r.CleanupUID == "" || r.API.Get(ctx, client.ObjectKey{Namespace: r.Namespace, Name: cleanup.SecretName}, &secret) != nil || secret.UID != r.CleanupUID || secret.DeletionTimestamp != nil {
 		return nil, errDenied
@@ -140,7 +136,7 @@ func (r Controller) CleanupFiles(ctx context.Context, t nv.Target) (*reg.Cleanup
 			return nil, errDenied
 		}
 	}
-	if !r.Check(t)(ctx, pair) {
+	if check == nil || !check(ctx, pair) {
 		return nil, errDenied
 	}
 	return &pair, nil

@@ -196,6 +196,25 @@ func (a Controller) creation(l lease.Lease, item g.Evidence, d frontend.Delegati
 	}
 }
 
+// RetirementCandidate is a routing hint only. Before any credential read,
+// CancelMember must independently confirm this member is still authorized,
+// protected, present and running at the same address.
+func (a Controller) RetirementCandidate(ctx context.Context, l lease.Lease, h auto.History) (string, error) {
+	if !bound(l, h) {
+		return "", g.ErrDenied
+	}
+	row, err := a.projection(ctx, l)
+	if err != nil || row.Delegation == nil {
+		return "", g.ErrDenied
+	}
+	d := row.Delegation
+	m := d.Grant.Plan.Old
+	if !d.Retiring || d.Binding != l.Binding || d.Grant.Target != l.Target() || m.Binding != row.Create.Binding || m.Address == "" {
+		return "", g.ErrDenied
+	}
+	return m.Address, nil
+}
+
 func (a Controller) CancelMember(ctx context.Context, l lease.Lease, h auto.History) (cloud.Member, error) {
 	if a.Authority == nil || !bound(l, h) {
 		return cloud.Member{}, g.ErrDenied

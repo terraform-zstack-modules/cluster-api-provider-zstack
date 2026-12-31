@@ -57,13 +57,17 @@ func TestCancellationReauthorizesOriginal(t *testing.T) {
 	cm := &core.ConfigMap{ObjectMeta: meta.ObjectMeta{Name: fmt.Sprintf("workload-%x", sha256.Sum256([]byte(request.UID))), Namespace: "retirement-system", UID: "retirement-id"}, Immutable: &frozen, Data: map[string]string{"cluster": string(b.History.ClusterUID), "infra": string(b.History.InfrastructureUID), "identity": string(raw)}}
 	ip := netip.MustParseAddr("10.35.33.18")
 	current := ip
-	a := Access{API: fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm, request).Build(), ProbeNamespace: cm.Namespace, CancelAddress: func(context.Context, Binding) (netip.Addr, error) { return current, nil }}
+	reads := 0
+	a := Access{API: fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm, request).Build(), ProbeNamespace: cm.Namespace, CancelAddress: func(context.Context, Binding) (netip.Addr, error) { reads++; return current, nil }}
 	check := a.retirementCheck(b, pin, ip)
 	if check(ctx) == nil {
 		t.Fatal("active request accepted")
 	}
 	if a.API.Delete(ctx, request) != nil || check(ctx) != nil {
 		t.Fatal("original marked request rejected")
+	}
+	if reads != 1 || check(ctx) != nil || reads != 2 {
+		t.Fatal("each credential read must verify the live address")
 	}
 	current = netip.MustParseAddr("10.35.33.19")
 	if check(ctx) == nil {

@@ -28,44 +28,54 @@ import (
 
 	infra "github.com/terraform-zstack-modules/cluster-api-provider-zstack/api/v1alpha1"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/cleanup"
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/gateway"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/hostverify"
 	mt "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/maintenance"
 	nv "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/nodeverify"
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/orchestrator/guest/policy"
 	c "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/contracts"
 	reg "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/registration"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/identity"
 )
 
 func (f *frame) grant(ctx context.Context, t nv.Target) (nv.Grant, error) {
+	g, _, err := f.grantWindow(ctx, t)
+	return g, err
+}
+
+func (f *frame) grantWindow(ctx context.Context, t nv.Target) (nv.Grant, policy.Window, error) {
 	if f.w == nil || f.t != t || !f.live(ctx) || !f.node(ctx) {
-		return nv.Grant{}, errDenied
-	}
-	w, err := f.window(ctx)
-	if err != nil {
-		return nv.Grant{}, errDenied
+		return nv.Grant{}, policy.Window{}, errDenied
 	}
 	pod, err := f.w.observer(ctx, f.m.Status.NodeRef.Name)
 	if err != nil {
-		return nv.Grant{}, errDenied
+		return nv.Grant{}, policy.Window{}, errDenied
 	}
 	e, err := f.evidence(ctx, f.e.Create)
 	if err != nil || !f.sameOrigin(e) {
-		return nv.Grant{}, errDenied
+		return nv.Grant{}, policy.Window{}, errDenied
 	}
+	return f.issueGrant(ctx, pod, e)
+}
+
+// bind gates access to the observer. Refresh the approval after the live
+// reads so grant and policy use the same window, never a previous call's.
+func (f *frame) issueGrant(ctx context.Context, pod nv.ObserverPod, e gateway.Evidence) (nv.Grant, policy.Window, error) {
+	w, err := f.window(ctx)
+	if err != nil || w.ApprovalID == f.h.ApprovalID || f.cancelling() && !w.AllowCancel {
+		return nv.Grant{}, policy.Window{}, errDenied
+	}
+	t := f.t
 	until := w.ValidUntil
 	if f.p != nil && f.h.Until.Before(until) {
 		until = f.h.Until
 	}
 	revision := sha256.Sum256([]byte(fmt.Sprintf("%q/%q/%q/%q/%q/%q/%q", f.h.Revision, w.ApprovalID, f.w.system, pod.UID, pod.AccountUID, pod.DaemonSetUID, e.TaskID)))
-	return nv.Grant{RetiringWorker: f.retiring(), Target: t, Mode: nv.Registered, Operation: e.Create, Receipt: c.NewReceipt(e.Outcome, e.TaskID, c.NoFailure), OriginalTaskID: e.TaskID, Revision: fmt.Sprintf("%x", revision), ValidUntil: until, SystemUID: f.w.system, Observer: pod, Access: "Gateway", ConnectionSecret: f.record.ConnectionSecret, FullRead: true}, nil
+	return nv.Grant{RetiringWorker: f.retiring(), Target: t, Mode: nv.Registered, Operation: e.Create, Receipt: c.NewReceipt(e.Outcome, e.TaskID, c.NoFailure), OriginalTaskID: e.TaskID, Revision: fmt.Sprintf("%x", revision), ValidUntil: until, SystemUID: f.w.system, Observer: pod, Access: "Gateway", ConnectionSecret: f.record.ConnectionSecret, FullRead: true}, w, nil
 }
 
 func (f *frame) policy(ctx context.Context, t nv.Target) (cleanup.Policy, error) {
-	grant, err := f.grant(ctx, t)
-	if err != nil {
-		return cleanup.Policy{}, errDenied
-	}
-	w, err := f.window(ctx)
+	grant, w, err := f.grantWindow(ctx, t)
 	if err != nil {
 		return cleanup.Policy{}, errDenied
 	}
@@ -81,13 +91,10 @@ func (f *frame) policy(ctx context.Context, t nv.Target) (cleanup.Policy, error)
 		p.ValidUntil = w.Closes
 	}
 	if j.Phase == mt.Checking || j.Phase == mt.Complete {
-		old := t
-		old.Subject.BootID = j.Original.Subject.BootID
-		if old != j.Original || !powerHistory(j, f.e) ||
-			j.NewBootID != "" && j.NewBootID != t.Subject.BootID || t.Subject.BootID == old.Subject.BootID || !f.revoked(ctx) {
+		if !j.MatchesRecovery(t) || !powerHistory(j, f.e) || !f.revoked(ctx) {
 			return cleanup.Policy{}, errDenied
 		}
-		p.PreviousBootID = old.Subject.BootID
+		p.PreviousBootID = j.Original.Subject.BootID
 		p.StopStartVerified = true
 		p.CredentialsInvalid = true
 	}
@@ -109,6 +116,13 @@ func (f *frame) policy(ctx context.Context, t nv.Target) (cleanup.Policy, error)
 		p.CredentialsInvalid = f.revoked(ctx)
 	}
 	return p, nil
+}
+
+// checker cannot publish. Its Resolve still reads the live observer and
+// workload identity via policy on every check. Only collection needs a
+// separate observer lookup to bind an exec session.
+func (f *frame) checker() cleanup.Publisher {
+	return cleanup.Publisher{API: f.API, Namespace: f.Namespace, SecretUID: f.CleanupUID, Resolve: f.policy}
 }
 
 func (f *frame) publisher(ctx context.Context) (cleanup.Publisher, error) {
@@ -146,8 +160,10 @@ func (f *frame) publisher(ctx context.Context) (cleanup.Publisher, error) {
 			}
 			return nv.Session{Grant: g, Pool: pool, Workload: session, Close: func(ctx context.Context) error { return ctx.Err() }}, nil
 		}}
-	verifier, err := nv.New(site)
-	return cleanup.Publisher{API: f.API, Namespace: f.Namespace, SecretUID: f.CleanupUID, Verifier: verifier, Resolve: f.policy}, err
+	p := f.checker()
+	var err error
+	p.Verifier, err = nv.New(site)
+	return p, err
 }
 
 func (r Controller) resolve(ctx context.Context, t nv.Target) (*frame, error) {
@@ -193,8 +209,7 @@ func (r Controller) Check(t nv.Target) reg.ConfirmCleanup {
 			return false
 		}
 		defer f.w.close()
-		p, err := f.publisher(ctx)
-		return err == nil && p.Check(t)(ctx, pair)
+		return f.checker().Check(t)(ctx, pair)
 	}
 }
 
@@ -202,6 +217,9 @@ func (r Controller) Confirm(ctx context.Context, pair reg.CleanupFiles) bool {
 	a := pair.Grant
 	op := a.Ref.Delivery.Create
 	var machines infra.ZStackMachineList
+	if !time.Now().Before(pair.Guest.ValidUntil) || pair.Guest.ValidUntil.After(a.ValidUntil) {
+		return false
+	}
 	if r.API == nil || a.Ref.MachineInfrastructureUID == "" || r.API.List(ctx, &machines, client.InNamespace(op.Binding.Scope.Namespace)) != nil || machines.Continue != "" {
 		return false
 	}

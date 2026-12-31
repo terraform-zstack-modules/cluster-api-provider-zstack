@@ -52,6 +52,15 @@ func main() {
 	}
 }
 
+func configureGatewayAPI(rc *rest.Config, probe bool) {
+	rc.Timeout = 4 * time.Second
+	if !probe {
+		// A single serialized dispatch needs multiple live policy and Secret
+		// reads. Budget for those reads without caching or extending the loan.
+		rc.QPS, rc.Burst = 20, 30
+	}
+}
+
 func run() error {
 	input := os.Stdin
 	if os.Getenv("CAPZ_MOUNTED_CONFIG") == "1" {
@@ -94,7 +103,7 @@ func run() error {
 	if err != nil {
 		return gateway.ErrDenied
 	}
-	rc.Timeout = 4 * time.Second
+	configureGatewayAPI(rc, cfg.Probe != nil)
 	scheme := runtime.NewScheme()
 	if core.AddToScheme(scheme) != nil {
 		return gateway.ErrDenied

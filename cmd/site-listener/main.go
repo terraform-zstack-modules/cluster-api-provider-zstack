@@ -269,16 +269,30 @@ func (s server) route(front net.Listener) error {
 // overlapping probes by changing the snapshot revision. Reconciliation
 // compares revisions before retiring the old backend. Never replay bytes.
 func (s server) proxy(in net.Conn) {
-	defer func() { _ = in.Close() }()
+	s.proxyPort(in, port)
+}
+
+func (s server) proxyPort(in net.Conn, service string) {
 	if s.observer != nil {
 		s.observer.streams.Add(1)
 		defer s.observer.streams.Add(-1)
 	}
+	defer func() { _ = in.Close() }()
 	st, err := s.dir.inspect(s.pin)
 	if err != nil || st.Fenced || len(st.Members) == 0 || s.observer != nil && !s.observer.local(st.Site) {
 		return
 	}
 	s.pin = st.Site
+	ctx := context.Background()
+	r := &route{pin: st.Site, in: in}
+	if s.observer != nil {
+		ctx, r.cancel = context.WithCancel(ctx)
+		defer r.cancel()
+		if !s.observer.track(r) {
+			return
+		}
+		defer s.observer.untrack(r)
+	}
 	members := st.Members
 	var candidate cloud.Member
 	var pending string
@@ -292,7 +306,14 @@ func (s server) proxy(in net.Conn) {
 		}
 	}
 	for _, member := range slices.Backward(members) {
-		out, err := net.DialTimeout("tcp4", member.Address+port, time.Second)
+		out, err := (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "tcp4", member.Address+service)
+		if err == nil && s.observer != nil && !s.observer.attach(r, out) {
+			_ = out.Close()
+			return
+		}
+		if err != nil && ctx.Err() != nil {
+			return
+		}
 		if err != nil {
 			if member == candidate && s.fenceFallback(st, pending) != nil {
 				return

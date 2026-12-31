@@ -41,6 +41,9 @@ const (
 	probe    = "registry.k8s.io/e2e-test-images/busybox:1.36.1-1"
 	manifest = "sha256:caec39cad3b12c26600baf6e67ba811ac15d28a9288d0ccdfffb4b318992c3bb"
 	configID = "sha256:3e0d9138669908f438c06993e9a6815bbd8c05411b8e9acfc297b3c8b017c28c"
+	// The sealed Noble disk also indexes this manifest under ctr's import
+	// alias. A rebuilt disk with another alias requires independent review.
+	importedProbe = "docker.io/library/import-2026-12-29@" + manifest
 )
 
 func desired(system types.UID) *apps.DaemonSet {
@@ -131,6 +134,14 @@ func (w *cluster) install(ctx context.Context) error {
 	return nil
 }
 
+func observerImage(st core.ContainerStatus) bool {
+	if st.ImageID == importedProbe {
+		return st.Image == probe
+	}
+	id := strings.TrimPrefix(st.ImageID, "containerd://")
+	return id == configID || id == manifest || id == strings.Split(probe, ":")[0]+"@"+manifest
+}
+
 func validObserver(p *core.Pod, ds *apps.DaemonSet, system types.UID) bool {
 	ref := meta.GetControllerOf(p)
 	if p.UID == "" || p.DeletionTimestamp != nil || ref == nil || ref.Kind != "DaemonSet" || ref.UID != ds.UID || ref.Name != ds.Name || ref.APIVersion != "apps/v1" ||
@@ -139,8 +150,7 @@ func validObserver(p *core.Pod, ds *apps.DaemonSet, system types.UID) bool {
 	}
 	seen := map[string]bool{}
 	for _, st := range p.Status.ContainerStatuses {
-		id := strings.TrimPrefix(st.ImageID, "containerd://")
-		if st.Name != "poll" && st.Name != "observe" || seen[st.Name] || !st.Ready || st.State.Running == nil || id != configID && id != manifest && id != strings.Split(probe, ":")[0]+"@"+manifest {
+		if st.Name != "poll" && st.Name != "observe" || seen[st.Name] || !st.Ready || st.State.Running == nil || !observerImage(st) {
 			return false
 		}
 		seen[st.Name] = true

@@ -30,6 +30,7 @@ import (
 
 	infrav1 "github.com/terraform-zstack-modules/cluster-api-provider-zstack/api/v1alpha1"
 	c "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/contracts"
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/registration"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/cluster"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/identity"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/vm"
@@ -40,6 +41,14 @@ const (
 	waitingForCAPI      = "WaitingForMachineDeletion"
 	canceledCreate      = "CanceledBeforeSubmission"
 )
+
+// HandoffVerifier checks a completed, scoped cancellation handoff against
+// current evidence. It is installed only for unattended management.
+type HandoffVerifier func(context.Context, *infrav1.ZStackMachine, vm.CreateRecord) bool
+
+// HandoffRecheck runs while a platform session is held. Only direct reads
+// of management state are allowed, including the original root binding.
+type HandoffRecheck func(context.Context, *infrav1.ZStackMachine, vm.CreateRecord, string) bool
 
 type deletionPlan struct {
 	target identity.BindingTarget
@@ -78,14 +87,45 @@ func (r *ZStackMachineReconciler) deleteMachine(ctx context.Context, obj *infrav
 		}
 		return r.finishDeletion(authorized, obj, plan, vm.RetireResult{Reason: canceledCreate})
 	}
+	// Take the site turn outside the tenant pool. Handoff verification and
+	// the final inventory check inside the retirement CAS both borrow from
+	// the gateway and must not be separated by a competing cancellation.
+	var result ctrl.Result
+	err = registration.RunRetirement(authorized, func(owned context.Context) error {
+		var e error
+		result, e = r.retireClaimed(owned, obj, plan)
+		return e
+	})
+	if err == registration.ErrCleanupBusy {
+		return ctrl.Result{RequeueAfter: clusterRetry}, nil
+	}
+	return result, err
+}
+
+func (r *ZStackMachineReconciler) retireClaimed(authorized context.Context, obj *infrav1.ZStackMachine, plan deletionPlan) (ctrl.Result, error) {
 	// A committed retirement claim resumes observation only. Never start a
 	// second cleanup against an instance that may already be recycled.
-	if channel := r.cleanupFor(authorized); channel != nil && plan.claim == nil {
+	if plan.claim == nil && (r.ConfirmHandoff != nil || r.RecheckHandoff != nil) {
+		if r.ConfirmHandoff == nil || r.RecheckHandoff == nil || !r.handoffReady(authorized, obj, plan) {
+			return ctrl.Result{RequeueAfter: clusterRetry}, nil
+		}
+	} else if channel := r.cleanupFor(authorized); channel != nil && plan.claim == nil {
 		if done, err := r.cancelDelivery(authorized, obj, plan, channel); err != nil || !done {
 			return ctrl.Result{RequeueAfter: clusterRetry}, err
 		}
 	}
 	return r.recycleMachine(authorized, obj, plan)
+}
+
+// Revalidate CAPI, ownership and authority around the external check. An
+// invalid handoff cannot fall back to a different cleanup channel.
+func (r *ZStackMachineReconciler) handoffReady(ctx context.Context, obj *infrav1.ZStackMachine, plan deletionPlan) bool {
+	current, err := r.refreshDeletion(ctx, plan)
+	if err != nil || current.ResourceVersion != obj.ResourceVersion || !r.ConfirmHandoff(ctx, current, plan.create) {
+		return false
+	}
+	fresh, err := r.refreshDeletion(ctx, plan)
+	return err == nil && fresh.ResourceVersion == obj.ResourceVersion && ctx.Err() == nil
 }
 
 func neverSubmitted(obj *infrav1.ZStackMachine, machineID string, plan deletionPlan) bool {
@@ -193,6 +233,9 @@ func (r *ZStackMachineReconciler) claimRetirement(ctx context.Context, plan dele
 	}
 	obj, err := r.refreshDeletion(ctx, plan)
 	if err != nil || obj.ResourceVersion != plan.create.Revision {
+		return c.Unverified
+	}
+	if r.ConfirmHandoff != nil && (r.RecheckHandoff == nil || !r.RecheckHandoff(ctx, obj.DeepCopy(), plan.create, claim.RootVolumeUUID) || ctx.Err() != nil) {
 		return c.Unverified
 	}
 	raw, err := json.Marshal(claim)

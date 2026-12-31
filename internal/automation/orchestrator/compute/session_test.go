@@ -18,6 +18,7 @@ package compute
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 )
 
 func TestDispatch(t *testing.T) {
+	const tagID = "tag"
 	for _, platform := range []c.Platform{c.Cloud, c.ZSvirt} {
 		scope := c.Scope{Namespace: "test", Project: "project", Platform: platform, ConnectionID: "site"}
 		op := c.Operation{Action: c.Create, ID: "id", Binding: c.Binding{Scope: scope, ClusterUID: "owner", MachineUID: "machine", VMUUID: "vm"}}
@@ -85,14 +87,37 @@ func TestDispatch(t *testing.T) {
 		}
 		s.record.Delivery = vm.DeliveryVersion{SecretUID: "uid", ResourceVersion: "one", Channel: vm.UserData}
 		d := vm.Delivery{Create: op, Version: s.record.Delivery, ImageID: path.ImageID, NetworkID: path.NetworkID}
-		r.ReadOf, r.TagUUID = g.RemoveTag, "tag"
+		r.ReadOf, r.TagUUID = g.RemoveTag, tagID
 		issued(g.Command{Target: r})
 		if _, e := s.BootstrapTag(ctx, d, path.Account, "other", false); e == nil {
 			t.Fatal("foreign tag")
 		}
-		if v, e := s.BootstrapTag(ctx, d, path.Account, "tag", false); e != nil || v != vm.CopyUnreadable {
+		if v, e := s.BootstrapTag(ctx, d, path.Account, tagID, false); e != nil || v != vm.CopyUnreadable {
 			t.Fatal("tag projection")
 		}
+		writeTag := r
+		writeTag.Action, writeTag.ReadOf = g.RemoveTag, ""
+		issued(g.Command{Target: writeTag})
+		dispatch := s.execute
+		for _, test := range []struct {
+			result    g.Result
+			err, want error
+		}{
+			{g.Result{}, g.ErrRemovalNotDispatched, vm.ErrRemovalNotAttempted},
+			{g.Result{Outcome: c.Completed}, g.ErrRemovalNotDispatched, g.ErrUncertain},
+			{g.Result{}, errors.Join(g.ErrRemovalNotDispatched, g.ErrRevocation), g.ErrUncertain},
+			{g.Result{}, g.ErrRevocation, g.ErrUncertain},
+			{g.Result{}, g.ErrUncertain, g.ErrUncertain},
+		} {
+			s.execute = func(context.Context, g.Command) (g.Result, error) { return test.result, test.err }
+			for _, remove := range []bool{false, true} {
+				state, err := s.BootstrapTag(ctx, d, path.Account, tagID, remove)
+				if state != vm.CopyUnknown || err != test.want {
+					t.Fatalf("remove=%v: %v", remove, err)
+				}
+			}
+		}
+		s.execute = dispatch
 		r.ReadOf, r.TagUUID, r.RootUUID = g.RetireVM, "", "root"
 		issued(g.Command{Target: r})
 		s.route.Cancel = true

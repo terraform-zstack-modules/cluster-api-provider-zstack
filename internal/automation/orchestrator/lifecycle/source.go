@@ -51,9 +51,10 @@ type progress struct {
 	Drained, Detached bool
 }
 type ledger struct {
-	Ref     approval.Target
-	Binding lease.Binding
-	Nodes   map[string]progress
+	Handoffs map[string]handoff `json:",omitempty"`
+	Ref      approval.Target
+	Binding  lease.Binding
+	Nodes    map[string]progress
 }
 type frame struct {
 	scale *approval.Plan
@@ -64,6 +65,8 @@ type frame struct {
 	l       lease.Lease
 	rows    []original
 	permits []g.Permit
+	journal g.Store
+	seal    *original
 }
 
 func digest(v any) string {
@@ -118,6 +121,13 @@ func (a Controller) request(ctx context.Context, ref approval.Target) (*infra.ZS
 	return &req, nil
 }
 func (a Controller) fence(ctx context.Context, ref approval.Target) ([]g.Permit, error) {
+	store, err := a.gatewayStore()
+	if err != nil {
+		return nil, err
+	}
+	if !g.WaitForIdle(ctx, store, a.Site) {
+		return nil, r.ErrUnknown
+	}
 	permits, err := g.ReadPermits(ctx, a.API, a.Policy, a.PolicyUID)
 	if err != nil || permits == nil {
 		return nil, r.ErrDenied
@@ -132,23 +142,27 @@ func (a Controller) fence(ctx context.Context, ref approval.Target) ([]g.Permit,
 		}
 		out = append(out, p)
 	}
-	found := false
+	pending, e := store.Pending(ctx, a.Site)
+	if e != nil || len(pending) > 0 {
+		return nil, r.ErrUnknown
+	}
+	return out, nil
+}
+
+func (a Controller) gatewayStore() (g.Store, error) {
+	var out g.Store
 	for _, site := range a.Router.Sites {
 		if site.Site != a.Site {
 			continue
 		}
 		store, ok := site.Journal.(g.Store)
-		if !ok || found || site.Policy != a.Policy || site.PolicyUID != a.PolicyUID {
-			return nil, r.ErrDenied
+		if !ok || store.API == nil || out.API != nil || site.Policy != a.Policy || site.PolicyUID != a.PolicyUID {
+			return g.Store{}, r.ErrDenied
 		}
-		pending, e := store.Pending(ctx, a.Site)
-		if e != nil || len(pending) > 0 {
-			return nil, r.ErrUnknown
-		}
-		found = true
+		out = store
 	}
-	if !found {
-		return nil, r.ErrDenied
+	if out.API == nil {
+		return g.Store{}, r.ErrDenied
 	}
 	return out, nil
 }
@@ -187,7 +201,11 @@ func (a Controller) load(ctx context.Context, ref approval.Target) (*frame, erro
 	if a.journal(ctx, f) != nil {
 		return nil, r.ErrDenied
 	}
-	f.rows, err = a.originals(ctx, f.Binding, f.h)
+	f.journal, err = a.gatewayStore()
+	if err != nil {
+		return nil, err
+	}
+	f.rows, err = a.originals(ctx, f.Binding, f.h, &f.journal)
 	if err != nil {
 		return nil, err
 	}
@@ -216,8 +234,16 @@ func (a Controller) observe(ctx context.Context, ref approval.Target) (*frame, e
 	if err != nil {
 		return nil, err
 	}
+	for i := range f.rows {
+		o := &f.rows[i]
+		if o.needsSeal {
+			f.seal = o
+			f.Revision = digest([]any{f.h, f.cm.ResourceVersion, permitIdentity(f.permits), f.Binding, o.Create, o.z.UID, o.z.ResourceVersion})
+			return f, nil
+		}
+	}
 	if hooked(f.rows) {
-		f.Revision = digest([]any{f.h, f.cm.ResourceVersion, f.permits, f.Binding})
+		f.Revision = digest([]any{f.h, f.cm.ResourceVersion, permitIdentity(f.permits), f.Binding})
 		return f, nil
 	}
 	f.ObjectsGone = len(remaining) == 0
@@ -226,23 +252,23 @@ func (a Controller) observe(ctx context.Context, ref approval.Target) (*frame, e
 	if err != nil || !f.ProbesGone {
 		return nil, r.ErrUnknown
 	}
-	for _, o := range f.rows {
-		m, e := a.machine(ctx, f, o)
-		if e != nil {
-			return nil, e
-		}
-		f.Originals = append(f.Originals, m.Original)
-		f.Machines[o.Create.ID] = m
+	if err := a.machines(ctx, f); err != nil {
+		return nil, err
 	}
-	if _, e := a.fence(ctx, ref); e != nil {
-		return nil, e
+	live, err := a.fence(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.Equal(permitIdentity(live), permitIdentity(f.permits)) {
+		return nil, r.ErrUnknown
 	}
 	f.Fenced = true
 	f.SubmissionSettled = true
 	f.HistoryComplete = true
 	f.Unexplained = new(int)
 	f.ExternalPreserved = f.NoSubmission || f.h.Frontend.Mode == "ExternalTCP" && f.h.Frontend.FrontendID != "" && f.h.Frontend.ListenerID != ""
-	f.Revision = digest([]any{f.Snapshot, f.h, f.cm.ResourceVersion, f.permits})
+	f.JournalRevision = f.cm.ResourceVersion
+	f.Revision = digest([]any{f.Snapshot, f.h, f.cm.ResourceVersion, permitIdentity(f.permits)})
 	if f.Revision == "" || !time.Now().Before(f.ValidUntil) {
 		return nil, r.ErrDenied
 	}
@@ -254,4 +280,16 @@ func (a Controller) Observe(ctx context.Context, ref approval.Target) (r.Snapsho
 		return r.Snapshot{}, err
 	}
 	return f.Snapshot, nil
+}
+
+// The issuer refreshes the loan deadline on minute boundaries. Only
+// compare grants already filtered by fence for current validity. Preserve
+// independent log expiry, approvals, command payloads and site bindings.
+// Never pass the comparison copies to a gateway as authorization.
+func permitIdentity(rows []g.Permit) []g.Permit {
+	out := slices.Clone(rows)
+	for i := range out {
+		out[i].ValidUntil = time.Time{}
+	}
+	return out
 }

@@ -2,6 +2,7 @@
 
 通过 Kubernetes Cluster API 在 ZStack Cloud 或 ZSvirt 上交付业务集群。v0.2.0 候选版已验证离线创建、独立 API 入口、工作节点扩缩容和受控回收。
 
+- **v0.3 测试站点**　[自动申请](docs/user-guide.md#v03-自动申请)需先启用站点服务，双端验收尚未签收。
 - **首次使用**　[使用手册](docs/user-guide.md)涵盖平台准备、申请示例、提交、访问、验收、扩缩容和删除。
 - **选型与验收**　核对[支持矩阵](docs/compatibility.md)及[双平台实测报告](docs/acceptance/platform-support-matrix.md)。
 - **准备发行物**　按 [v0.2 候选物料流程](test/release/candidate/README.md)核验 Provider、管理盘和节点盘。源码仓库不随附磁盘镜像或现场授权。

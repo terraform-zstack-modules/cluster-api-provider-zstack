@@ -122,6 +122,39 @@ func (m Monitor) state(r cluster.WorkloadReport, h *head) State {
 	return State{Reason: s.ProbeReason, BusinessReady: s.BusinessReady, CleanupConfirmed: h.Latest.Cleaned}
 }
 
+// QueryAfter accepts only the most recent completed round started after
+// the protected Running observation. Check the live membership on every use.
+func (m Monitor) QueryAfter(ctx context.Context, running time.Time) (State, time.Time, error) {
+	if running.IsZero() {
+		return State{}, time.Time{}, ErrUnavailable
+	}
+	r, err := m.report(ctx)
+	if err != nil {
+		return State{}, time.Time{}, err
+	}
+	h, err := m.load(ctx)
+	if err != nil {
+		return State{}, time.Time{}, err
+	}
+	return m.after(ctx, r, h, running)
+}
+
+func (m Monitor) after(ctx context.Context, r cluster.WorkloadReport, h *head, running time.Time) (State, time.Time, error) {
+	latest := h.Latest
+	if !latest.StartedAt.After(running) || !latest.Cleaned {
+		return State{}, time.Time{}, ErrPending
+	}
+	state := m.state(r, h)
+	until := latest.FinishedAt.Add(m.MaxAge)
+	if bound := r.ObservedAt.Add(m.MaxAge); bound.Before(until) {
+		until = bound
+	}
+	if !time.Now().Before(until) || ctx.Err() != nil || (!state.BusinessReady && state.Reason != cluster.ProbeDegraded) {
+		return State{}, time.Time{}, ErrPending
+	}
+	return state, until, nil
+}
+
 // Query only reads the latest attempt. It never receives a workload authority.
 func (m Monitor) Query(ctx context.Context) (State, error) {
 	r, err := m.report(ctx)
@@ -138,23 +171,48 @@ func (m Monitor) Query(ctx context.Context) (State, error) {
 type runFunc func(context.Context, cluster.WorkloadReport, string, func(probe.Receipt) error) (cluster.ProbeEvidence, error)
 
 func (m Monitor) Reconcile(ctx context.Context, a cni.Authority) (State, error) {
-	return m.runProbe(ctx, a, false)
+	return m.round(ctx, false, m.runner(a))
 }
 
-// Reprobe never reuses a pre-maintenance success for recovery. An earlier
-// attempt without confirmed cleanup continues to block all new writes.
+// Reprobe forces a fresh round unless cleanup of the prior one is pending.
 func (m Monitor) Reprobe(ctx context.Context, a cni.Authority) (State, error) {
-	return m.runProbe(ctx, a, true)
+	return m.round(ctx, true, m.runner(a))
 }
 
-func (m Monitor) runProbe(ctx context.Context, a cni.Authority, fresh bool) (State, error) {
-	return m.round(ctx, fresh, func(ctx context.Context, r cluster.WorkloadReport, id string, save func(probe.Receipt) error) (cluster.ProbeEvidence, error) {
+// PrepareAfter starts at most one probe for a fresh, stable membership.
+// Its result never proves recovery. The caller must independently QueryAfter
+// under the renewed grant before accepting the durable evidence.
+func (m Monitor) PrepareAfter(ctx context.Context, a cni.Authority, running time.Time) error {
+	return m.prepareAfter(ctx, running, m.runner(a))
+}
+
+func (m Monitor) prepareAfter(ctx context.Context, running time.Time, run runFunc) error {
+	if running.IsZero() || !time.Now().After(running) || ctx.Err() != nil {
+		return ErrUnavailable
+	}
+	r, err := m.report(ctx)
+	if err != nil {
+		return err
+	}
+	h, err := m.load(ctx)
+	if err != nil {
+		return err
+	}
+	if _, _, err = m.after(ctx, r, h, running); err != ErrPending {
+		return err
+	}
+	_, err = m.start(ctx, r, h, run)
+	return err
+}
+
+func (m Monitor) runner(a cni.Authority) runFunc {
+	return func(ctx context.Context, r cluster.WorkloadReport, id string, save func(probe.Receipt) error) (cluster.ProbeEvidence, error) {
 		token, err := issue(ctx, m.Management, m.Target, a, runner)
 		if err != nil {
 			return cluster.ProbeEvidence{}, err
 		}
 		return probe.RunTracked(ctx, m.Target, a.CA, token, r, id, save)
-	})
+	}
 }
 
 func (m Monitor) reconcile(ctx context.Context, run runFunc) (State, error) {
@@ -177,12 +235,22 @@ func (m Monitor) round(ctx context.Context, fresh bool, run runFunc) (State, err
 	if !fresh && (s.BusinessReady || s.Reason == cluster.ProbeDegraded) {
 		return s, nil
 	}
+	if state, err := m.start(ctx, r, h, run); err != nil {
+		return state, err
+	}
+	return m.Query(ctx)
+}
+
+func (m Monitor) start(ctx context.Context, r cluster.WorkloadReport, h *head, run runFunc) (State, error) {
+	if ctx.Err() != nil || h.Latest.Round != "" && !h.Latest.Cleaned {
+		return State{}, ErrPending
+	}
 	if len(r.ProbeMembers()) == 0 || time.Since(r.ObservedAt) > min(m.MaxAge, time.Minute) || r.ObservedAt.After(time.Now()) {
-		return s, ErrUnavailable
+		return m.state(r, h), ErrUnavailable
 	}
 	h.Receipts = nil
 	h.Latest = cluster.ProbeEvidence{ClusterUID: r.ClusterUID, Version: r.Version, Round: probe.NewRound(), StartedAt: time.Now().UTC(), Members: r.ProbeMembers()}
-	if err = h.save(ctx, m.API); err != nil {
+	if err := h.save(ctx, m.API); err != nil {
 		return State{}, err
 	}
 	e, err := run(ctx, r, h.Latest.Round, func(p probe.Receipt) error {
@@ -208,7 +276,7 @@ func (m Monitor) round(ctx context.Context, fresh bool, run runFunc) (State, err
 	if err != nil {
 		return m.state(r, h), ErrUnavailable
 	}
-	return m.Query(ctx)
+	return State{}, nil
 }
 
 // Recover may run only after the old writer is fenced. Supplemental receipts

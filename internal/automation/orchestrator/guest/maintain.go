@@ -30,6 +30,7 @@ import (
 
 	infra "github.com/terraform-zstack-modules/cluster-api-provider-zstack/api/v1alpha1"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/approval"
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/cleanup"
 	g "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/gateway"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/lease"
 	mt "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/maintenance"
@@ -135,16 +136,19 @@ func recovered(workers int32, s readiness.State) bool {
 }
 
 func (f *frame) recovery(ctx context.Context, j mt.Record) (mt.Recovery, error) {
-	if f.Probe == nil || f.p == nil || !powerHistory(j, f.e) || !f.node(ctx) || !f.revoked(ctx) {
+	if f.Probe == nil || f.p == nil || !powerHistory(j, f.e) || !f.node(ctx) || !j.MatchesRecovery(f.t) || !f.revoked(ctx) {
 		return mt.Recovery{}, errDenied
 	}
+	withdrawn := controller.CleanupReceiptWithdrawn(&f.z, j.Original.Subject.NodeUID, j.AfterAudit)
 	audit := signed(&f.z, j)
 	passed := false
+	var until time.Time
 	if audit != "" {
-		s, err := f.Probe(ctx, f.p, f.l, f.h)
+		s, expiry, err := f.Probe(ctx, f.p, f.l, f.h, j.Running, false)
+		until = expiry
 		passed = err == nil && recovered(f.p.Request.Workers.Replicas, s)
 	}
-	return mt.Recovery{Window: j.Window, Current: f.t, ControllerAudit: audit, CredentialsRevoked: true, ProbePassed: passed, ObservedAt: time.Now()}, nil
+	return mt.Recovery{Window: j.Window, Current: f.t, ControllerAudit: audit, AuditWithdrawn: withdrawn, CredentialsRevoked: true, ProbePassed: passed, ProbeValidUntil: until, ObservedAt: time.Now()}, nil
 }
 
 func (f *frame) advance(ctx context.Context, j mt.Record) error {
@@ -165,10 +169,42 @@ func (f *frame) advance(ctx context.Context, j mt.Record) error {
 	}
 	rec := mt.Reconciler{API: f.API, Namespace: f.Namespace, LedgerUID: f.MaintenanceUID, Gateway: gateway, Publisher: pub, Resolve: f.permit, Receipt: f.receipt, Recovery: f.recovery}
 	_, err = rec.Reconcile(ctx, m)
+	if cause := cleanup.Failure(err); cause != nil {
+		return cause
+	}
 	if errors.Is(err, mt.ErrEvidence) || errors.Is(err, mt.ErrUnknown) || errors.Is(err, mt.ErrBusy) {
 		return nil
 	}
 	return err
+}
+
+// PrepareRecovery runs outside the site gate after the new boot has
+// been pinned. No probe is started for a stale boot, an unrevoked token,
+// or an unrelated request. Resume independently verifies all evidence.
+func (r Controller) PrepareRecovery(ctx context.Context, p *approval.Plan, l lease.Lease, h registration.History) (bool, error) {
+	rows, err := r.ledger(ctx)
+	if err != nil || p == nil {
+		return false, errDenied
+	}
+	for _, j := range rows {
+		if j.RequestUID != string(l.RequestUID) || j.Phase != mt.Checking || j.AfterAudit == "" {
+			continue
+		}
+		f, err := r.bind(ctx, p, l, h, j.Original.Infrastructure)
+		if err != nil || r.Probe == nil || !powerHistory(j, f.e) || !f.live(ctx) {
+			return false, errDenied
+		}
+		if f.open(ctx, false) != nil {
+			return false, errDenied
+		}
+		defer f.w.close()
+		if !j.MatchesRecovery(f.t) || !f.revoked(ctx) {
+			return false, errDenied
+		}
+		_, _, err = r.Probe(ctx, p, l, h, j.Running, true)
+		return true, err
+	}
+	return false, nil
 }
 
 // Resume only follows existing power claims. No workload access is
@@ -199,6 +235,9 @@ func (r Controller) Resume(ctx context.Context, p *approval.Plan, l lease.Lease,
 				return true, nil
 			}
 			defer f.w.close()
+			if !j.MatchesRecovery(f.t) {
+				return true, nil
+			}
 		}
 		return true, f.advance(ctx, j)
 	}

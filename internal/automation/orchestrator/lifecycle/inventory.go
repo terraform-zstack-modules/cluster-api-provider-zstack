@@ -46,6 +46,8 @@ import (
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/webhook"
 )
 
+const machineKind = "Machine"
+
 type Controller struct {
 	API                                          client.Client
 	Router                                       compute.Router
@@ -63,9 +65,10 @@ type Controller struct {
 
 type original struct {
 	g.Evidence
-	never   bool
-	machine *capi.Machine
-	z       *infra.ZStackMachine
+	never     bool
+	needsSeal bool
+	machine   *capi.Machine
+	z         *infra.ZStackMachine
 }
 
 func (o original) original() r.Original {
@@ -80,7 +83,7 @@ func (o original) valid(b lease.Binding, h reg.History) bool {
 	return o.InfrastructureUID == string(b.InfrastructureUID) && o.ImageID != "" && o.NetworkID == h.Frontend.NetworkID && op.Binding.ClusterUID == string(b.ClusterUID) && op.Check(o.Site.Scope, c.Create) == c.NoFailure && o.MachineInfrastructureUID != "" && o.RootUUID != "" && o.RootUUID != op.Binding.VMUUID && hostverify.Completed(op, o.receipt()) && (o.PoolUID == "" || o.PoolUID == string(h.Objects["MachineDeployment/"+h.Target.Key.Name+"-workers"]))
 }
 
-func (a Controller) originals(ctx context.Context, b lease.Binding, h reg.History) ([]original, error) {
+func (a Controller) originals(ctx context.Context, b lease.Binding, h reg.History, journal *g.Store) ([]original, error) {
 	ns := a.Site.Scope.Namespace
 	if a.API == nil || b.RequestUID == "" || a.Policy.Namespace == "" || a.Policy.Namespace == ns {
 		return nil, r.ErrDenied
@@ -121,7 +124,7 @@ func (a Controller) originals(ctx context.Context, b lease.Binding, h reg.Histor
 		}
 		out = append(out, o)
 	}
-	if !a.pending(ctx, b, h, zs.Items, &out, seen) {
+	if !a.pending(ctx, b, h, zs.Items, &out, seen, journal) {
 		return nil, r.ErrUnknown
 	}
 	if !link(out, h, machines.Items, zs.Items) {
@@ -164,10 +167,10 @@ func link(rows []original, h reg.History, machines []capi.Machine, zs []infra.ZS
 			}
 			continue
 		}
-		if o.never {
+		if o.never || o.needsSeal {
 			continue
 		}
-		if controller == nil || controller.Kind != "Machine" || string(controller.UID) != o.Create.Binding.MachineUID {
+		if controller == nil || controller.Kind != machineKind || string(controller.UID) != o.Create.Binding.MachineUID {
 			return false
 		}
 		record, err := vm.ReadCreateRecord(z)
@@ -185,7 +188,7 @@ func (a Controller) Inspect(ctx context.Context, q pool.Query, prior []pool.Memb
 		return pool.Inventory{}, err
 	}
 	b := lease.Binding{RequestUID: q.Target.UID, ClusterUID: q.ClusterUID, InfrastructureUID: q.InfrastructureUID}
-	rows, err := a.originals(ctx, b, h)
+	rows, err := a.originals(ctx, b, h, nil)
 	if err != nil {
 		return pool.Inventory{}, pool.ErrEvidence
 	}
@@ -247,7 +250,7 @@ func (a Controller) forPool(ctx context.Context, q pool.Query) (infra.ZStackClus
 
 // An explicit, owner-checked Prepared decision under a live provisioning
 // fence proves non-dispatch. Missing status or a missing claim never does.
-func (a Controller) pending(ctx context.Context, b lease.Binding, h reg.History, zs []infra.ZStackMachine, out *[]original, seen map[string]bool) bool {
+func (a Controller) pending(ctx context.Context, b lease.Binding, h reg.History, zs []infra.ZStackMachine, out *[]original, seen map[string]bool, journal *g.Store) bool {
 	for i := range zs {
 		z := &zs[i]
 		if seen[string(z.UID)] || b.ClusterUID == "" {
@@ -258,38 +261,90 @@ func (a Controller) pending(ctx context.Context, b lease.Binding, h reg.History,
 		if err != nil || op.Binding.ClusterUID != string(b.ClusterUID) {
 			continue
 		}
-		if !unsubmitted(z, rec) || op.Check(a.Site.Scope, c.Create) != c.NoFailure || seen[op.ID] || seen[op.Binding.MachineUID] || seen[op.Binding.VMUUID] {
+		if op.Check(a.Site.Scope, c.Create) != c.NoFailure || seen[op.ID] || seen[op.Binding.MachineUID] || seen[op.Binding.VMUUID] {
 			return false
 		}
-		ref := meta.GetControllerOf(z)
-		if ref == nil || ref.Kind != "Machine" || string(ref.UID) != op.Binding.MachineUID {
+		needsSeal, ok := a.checkPending(ctx, b, h, z, rec, journal)
+		if !ok {
 			return false
 		}
-		var m capi.Machine
-		var owner capi.Cluster
-		var cluster infra.ZStackCluster
-		if a.API.Get(ctx, client.ObjectKey{Namespace: z.Namespace, Name: ref.Name}, &m) != nil || m.UID != ref.UID || m.Spec.ProviderID != "" || a.API.Get(ctx, h.Target.Key, &owner) != nil || owner.UID != b.ClusterUID || a.API.Get(ctx, h.Target.Key, &cluster) != nil || cluster.UID != b.InfrastructureUID {
-			return false
-		}
-		scoped, e := a.Router.Store.CheckMachine(ctx, &owner, &cluster, &m, z)
-		if e != nil {
-			return false
-		}
-		binding := identity.BindingStore{Reader: a.API, Authorize: a.Router.Store.Authorize}
-		current, e := binding.Read(scoped, identity.BindingTarget{Key: client.ObjectKeyFromObject(z), MachineUID: m.UID, InfrastructureUID: z.UID, ClusterUID: b.ClusterUID, Scope: a.Site.Scope})
-		if e != nil || current != op {
-			return false
-		}
-		*out = append(*out, original{never: true, Evidence: g.Evidence{Site: a.Site, MachineInfrastructureUID: string(z.UID), Create: op, ImageID: z.Spec.ImageID, NetworkID: z.Spec.NetworkID}, z: z})
+		*out = append(*out, original{never: !needsSeal, needsSeal: needsSeal, Evidence: g.Evidence{Site: a.Site, MachineInfrastructureUID: string(z.UID), Create: op, ImageID: z.Spec.ImageID, NetworkID: z.Spec.NetworkID}, z: z})
 		seen[op.ID], seen[op.Binding.MachineUID], seen[op.Binding.VMUUID] = true, true, true
 	}
 	return true
 }
 
+func (a Controller) checkPending(ctx context.Context, b lease.Binding, h reg.History, z *infra.ZStackMachine, rec vm.CreateRecord, journal *g.Store) (needsSeal, ok bool) {
+	op := rec.Intent.Operation
+	candidate := journal != nil && sealCandidate(z, rec)
+	if !unsubmitted(z, rec) && !candidate {
+		return false, false
+	}
+	ref := meta.GetControllerOf(z)
+	if ref == nil || ref.Kind != machineKind || string(ref.UID) != op.Binding.MachineUID {
+		return false, false
+	}
+	var m capi.Machine
+	var owner capi.Cluster
+	var cluster infra.ZStackCluster
+	if a.API.Get(ctx, client.ObjectKey{Namespace: z.Namespace, Name: ref.Name}, &m) != nil || m.UID != ref.UID || m.Spec.ProviderID != "" || a.API.Get(ctx, h.Target.Key, &owner) != nil || owner.UID != b.ClusterUID || a.API.Get(ctx, h.Target.Key, &cluster) != nil || cluster.UID != b.InfrastructureUID {
+		return false, false
+	}
+	scoped, e := a.Router.Store.CheckMachine(ctx, &owner, &cluster, &m, z)
+	if e != nil {
+		return false, false
+	}
+	binding := identity.BindingStore{Reader: a.API, Authorize: a.Router.Store.Authorize}
+	target := identity.BindingTarget{Key: client.ObjectKeyFromObject(z), MachineUID: m.UID, InfrastructureUID: z.UID, ClusterUID: b.ClusterUID, Scope: a.Site.Scope}
+	current, e := binding.Read(scoped, target)
+	if e != nil || current != op {
+		return false, false
+	}
+
+	if candidate {
+		if rec.ConnectionSecret != cluster.Spec.ConnectionSecret || !a.gatewayRoute(scoped, b, target, rec) {
+			return false, false
+		}
+		needsSeal = rec.State == vm.Claimed || !journal.CreateFenced(ctx, a.Site, createTarget(b, op))
+		if needsSeal && (z.DeletionTimestamp != nil || m.DeletionTimestamp != nil) {
+			return false, false
+		}
+	}
+	return needsSeal, true
+}
+
+// A dispatch tombstone can only exclude a write on this exact Gateway.
+// In particular, a direct (legacy) compute route must never qualify.
+func (a Controller) gatewayRoute(ctx context.Context, b lease.Binding, target identity.BindingTarget, rec vm.CreateRecord) bool {
+	scope := a.Site.Scope
+	route, err := a.Router.Store.ComputeRoute(ctx, identity.Request{
+		Namespace: scope.Namespace, Platform: scope.Platform, Project: scope.Project, NetworkID: rec.Parameters.NetworkID,
+		ConnectionSecret: client.ObjectKey{Namespace: scope.Namespace, Name: rec.ConnectionSecret}, Bound: &scope,
+	})
+	return err == nil && route.Machine == target && route.Scope == scope && route.RequestUID == string(b.RequestUID) &&
+		route.ClusterUID == string(b.ClusterUID) && route.InfrastructureUID == string(b.InfrastructureUID) &&
+		route.Account == a.Site.AccountUUID && route.ImageID == rec.Parameters.ImageID && route.NetworkID == rec.Parameters.NetworkID
+}
+
+func createTarget(b lease.Binding, op c.Operation) g.Target {
+	return g.Target{RequestUID: string(b.RequestUID), InfrastructureUID: string(b.InfrastructureUID), Create: op, OperationID: op.ID, Action: g.CreateVM}
+}
+
 func unsubmitted(z *infra.ZStackMachine, rec vm.CreateRecord) bool {
+	return rec.State == vm.Prepared && rec.Delivery == (vm.DeliveryVersion{}) && noCreateReceipt(z, rec)
+}
+
+// A local claim or rejection alone never proves non-dispatch. Legacy claims
+// without a delivery version cannot be correlated to this Gateway operation.
+func sealCandidate(z *infra.ZStackMachine, rec vm.CreateRecord) bool {
+	return z.UID != "" && z.ResourceVersion != "" && noCreateReceipt(z, rec) &&
+		(rec.State == vm.Claimed && rec.Delivery.Valid() || rec.State == vm.Rejected && rec.Delivery == (vm.DeliveryVersion{}))
+}
+
+func noCreateReceipt(z *infra.ZStackMachine, rec vm.CreateRecord) bool {
 	_, pin := z.Annotations[infra.NodeUIDAnnotation]
 	_, retire := z.Annotations[infra.RetireClaimAnnotation]
 	status := z.Status.Operation
 	ready := z.Status.Initialization.Provisioned
-	return !pin && !retire && rec.State == vm.Prepared && rec.Parameters == z.Spec.MachineParameters && rec.Delivery == (vm.DeliveryVersion{}) && z.Spec.ProviderID == "" && z.Status.VMUUID == "" && len(z.Status.Addresses) == 0 && (ready == nil || !*ready) && (status == nil || status.ID == rec.Intent.Operation.ID && status.Type == "Create" && status.TaskID == "")
+	return !pin && !retire && rec.Parameters == z.Spec.MachineParameters && z.Spec.ProviderID == "" && z.Status.VMUUID == "" && len(z.Status.Addresses) == 0 && (ready == nil || !*ready) && (status == nil || status.ID == rec.Intent.Operation.ID && status.Type == "Create" && status.TaskID == "" && (status.Phase == "Blocked" || status.Phase == "Rejected" || status.Phase == "Uncertain"))
 }

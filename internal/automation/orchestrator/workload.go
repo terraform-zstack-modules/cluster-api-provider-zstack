@@ -42,13 +42,14 @@ import (
 // Access is scoped to a protected registration and the pinned workload CA.
 // A site supplies measured network data, never a server from the requester.
 type Access struct {
-	API            client.Client
-	Store          registration.Store
-	Sessions       cluster.Sessions
-	Management     delivery.ManagementTarget
-	ProbeNamespace string
-	CancelAddress  func(context.Context, Binding) (netip.Addr, error)
-	Lock           []byte
+	API             client.Client
+	Store           registration.Store
+	Sessions        cluster.Sessions
+	Management      delivery.ManagementTarget
+	ProbeNamespace  string
+	CancelCandidate func(context.Context, Binding) (netip.Addr, error)
+	CancelAddress   func(context.Context, Binding) (netip.Addr, error)
+	Lock            []byte
 }
 
 func (a Access) Open(ctx context.Context, b Binding, pin workload.AccessPin, target bundle.Target) (Workload, error) {
@@ -92,10 +93,10 @@ func (a Access) Open(ctx context.Context, b Binding, pin workload.AccessPin, tar
 		return nil
 	}
 	if b.Plan == nil {
-		if a.CancelAddress == nil {
+		if a.CancelAddress == nil || a.CancelCandidate == nil {
 			return Workload{}, errChanged
 		}
-		ip, e := a.CancelAddress(ctx, b)
+		ip, e := a.CancelCandidate(ctx, b)
 		if e != nil {
 			return Workload{}, errChanged
 		}

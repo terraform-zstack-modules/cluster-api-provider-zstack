@@ -51,6 +51,14 @@ func (s *siteSession) GatewayTag(ctx context.Context, d vm.Delivery, tag string,
 	return s.cleanupBackend().GatewayTag(ctx, d, tag, remove, current)
 }
 
+func (s *siteSession) GatewayPowerRead(ctx context.Context, b c.Binding, start bool) ([]c.Instance, bool, c.Reason) {
+	transition := "Stopping"
+	if start {
+		transition = "Starting"
+	}
+	return s.lookupVM(ctx, b, transition)
+}
+
 func (s *siteSession) GatewayPower(ctx context.Context, b c.Binding, start bool, operation string) c.Receipt {
 	if !validBinding(b) || b.Scope != s.scope || !uuid.MatchString(operation) || s.caps.Scope != b.Scope || ctx.Err() != nil {
 		return c.NewReceipt(c.Rejected, "", c.PermissionDenied)

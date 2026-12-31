@@ -530,3 +530,73 @@ func TestRetirementReadback(t *testing.T) {
 		})
 	}
 }
+
+func TestLoanAcrossRefresh(t *testing.T) {
+	for _, platform := range []c.Platform{c.Cloud, c.ZSvirt} {
+		t.Run(string(platform), func(t *testing.T) {
+			f := startFixture(t, platform)
+			f.auth.ValidUntil = time.Now().UTC().Add(25 * time.Second)
+			cmd := command(f.auth)
+			original := permit(f.auth, cmd)
+			var issued atomic.Bool
+			var calls atomic.Int32
+			source := func(context.Context, Target) (Permit, error) {
+				p := original
+				if issued.Swap(true) {
+					p.ValidUntil = p.ValidUntil.Add(time.Minute)
+				}
+				return p, nil
+			}
+			forward := func(ctx context.Context, p Permit, _ Command, current func() bool) (Result, error) {
+				calls.Add(1)
+				if deadline, ok := ctx.Deadline(); !ok || deadline.After(original.ValidUntil) || p != original || !current() {
+					return Result{}, ErrDenied
+				}
+				return Result{Outcome: c.Completed}, nil
+			}
+			dir := t.TempDir()
+			if err := os.Chmod(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			f.startServer(t, dir, source, forward)
+			client := f.client(t)
+			client.resolve = func(context.Context, Target) (Authorization, error) {
+				a := original.Authorization
+				if issued.Load() {
+					a.ValidUntil = a.ValidUntil.Add(time.Minute)
+				}
+				return a, nil
+			}
+			result, err := client.Execute(t.Context(), cmd)
+			if err != nil || result.Outcome != c.Completed || calls.Load() != 1 {
+				t.Fatalf("renewal lost the original loan: %v, calls=%d", err, calls.Load())
+			}
+		})
+	}
+}
+
+func TestRenewalLimits(t *testing.T) {
+	f := startFixture(t, c.Cloud)
+	original := f.auth
+	for _, change := range []func(*Authorization){
+		func(a *Authorization) { a.ValidUntil = original.ValidUntil.Add(-time.Second) },
+		func(a *Authorization) { a.LogValidUntil = a.LogValidUntil.Add(time.Second) },
+		func(a *Authorization) { a.Binding.PolicyGeneration++ },
+		func(a *Authorization) { a.ApprovalID = id(101) },
+		func(a *Authorization) { a.Capabilities = c.Denied },
+		func(a *Authorization) { a.Target.Create.ID = id(102) },
+	} {
+		next := original
+		next.ValidUntil = next.ValidUntil.Add(time.Minute)
+		change(&next)
+		if next.covers(original) {
+			t.Fatal("changed authorization accepted as renewal")
+		}
+	}
+	cl := f.client(t)
+	expired := original
+	expired.ValidUntil = time.Now().Add(-time.Second)
+	if cl.current(t.Context(), expired) {
+		t.Fatal("revived expired loan")
+	}
+}

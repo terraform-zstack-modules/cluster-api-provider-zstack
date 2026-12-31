@@ -22,10 +22,12 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -59,6 +61,66 @@ type observer struct {
 	observerConfig
 	api     kube.Client
 	streams atomic.Int64
+
+	// The directory lock serializes snapshot reads with closing. This lock
+	// covers the gap between a snapshot and dialing either proxy leg.
+	mu             sync.Mutex
+	closingBinding lease.Binding
+	routes         map[*route]struct{}
+}
+
+type route struct {
+	pin     site
+	in, out net.Conn
+	cancel  context.CancelFunc
+}
+
+func (o *observer) track(r *route) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.closingBinding == r.pin.Binding {
+		return false
+	}
+	if o.routes == nil {
+		o.routes = make(map[*route]struct{})
+	}
+	o.routes[r] = struct{}{}
+	return true
+}
+
+func (o *observer) untrack(r *route) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	delete(o.routes, r)
+}
+
+func (o *observer) attach(r *route, out net.Conn) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.closingBinding == r.pin.Binding {
+		return false
+	}
+	r.out = out
+	return true
+}
+
+// A deleted VM may never return a FIN. Only close streams of this exact
+// site, and leave the count to the proxy defers. A subsequent observation
+// must independently prove that no streams remain.
+func (o *observer) drain(pin site) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.closingBinding = pin.Binding
+	for r := range o.routes {
+		if !reflect.DeepEqual(r.pin, pin) {
+			continue
+		}
+		r.cancel()
+		_ = r.in.Close()
+		if r.out != nil {
+			_ = r.out.Close()
+		}
+	}
 }
 
 func runObserved(d directory, input io.Reader) error {
@@ -309,13 +371,17 @@ func (o *observer) inspect(d directory, pin site, l lease.Lease, closing bool, v
 			v.Publisher = st.Site.Binding
 			return false, nil
 		}
-		if len(st.Members) != 0 || o.streams.Load() != 0 {
+		if len(st.Members) != 0 || pin.Control != "" {
 			return false, errRejected
 		}
 		for _, g := range st.Grants {
 			if g.replacing() {
 				return false, errRejected
 			}
+		}
+		if o.streams.Load() != 0 {
+			o.drain(st.Site)
+			return false, errRejected
 		}
 		if st.replace([]policy{}) != nil {
 			return false, errRejected

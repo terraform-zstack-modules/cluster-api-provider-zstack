@@ -35,12 +35,12 @@ import (
 )
 
 type Site struct {
-	Site      g.Site
-	Service   g.Service
-	Journal   g.Journal
-	Policy    client.ObjectKey
-	PolicyUID types.UID
-	Binding   webhook.SiteBinding
+	Site                   g.Site
+	Service                g.Service
+	Journal                g.Journal
+	Policy                 client.ObjectKey
+	PolicyUID, EvidenceUID types.UID
+	Binding                webhook.SiteBinding
 }
 
 type Router struct {
@@ -143,6 +143,7 @@ type session struct {
 	observerTag string
 	route       reg.Route
 	record      vm.CreateRecord
+	evidence    func(context.Context) ([]g.Evidence, error)
 	permits     func(context.Context) ([]g.Permit, error)
 	execute     func(context.Context, g.Command) (g.Result, error)
 	verify      func(context.Context, g.Action) bool
@@ -154,6 +155,9 @@ func (r Router) open(path reg.Route, record vm.CreateRecord, verify func(context
 		return nil, err
 	}
 	loan := &session{route: path, record: record, verify: verify}
+	loan.evidence = func(ctx context.Context) ([]g.Evidence, error) {
+		return g.ReadEvidence(ctx, r.Store.Reader, client.ObjectKey{Namespace: s.Policy.Namespace, Name: g.EvidenceName}, s.EvidenceUID)
+	}
 	loan.permits = func(ctx context.Context) ([]g.Permit, error) {
 		items, e := g.ReadPermits(ctx, r.Store.Reader, s.Policy, s.PolicyUID)
 		if e != nil {

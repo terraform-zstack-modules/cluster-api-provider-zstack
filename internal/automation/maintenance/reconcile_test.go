@@ -68,7 +68,7 @@ func setup(t *testing.T, platform c.Platform) *fixture {
 	f.Resolve = func(context.Context, Machine) (Permit, error) { return f.permitValue, nil }
 	f.publish = f.collect
 	f.pair = func(context.Context, nv.Target, string) (reg.CleanupFiles, error) { return f.state, nil }
-	f.controller = func(context.Context, nv.Target) bool { return f.accepted }
+	f.controller = func(context.Context, nv.Target, string) bool { return f.accepted }
 	f.execute = f.dispatch
 	f.Receipt = func(_ context.Context, target gw.Target) (Receipt, error) {
 		power := "Stopped"
@@ -78,7 +78,7 @@ func setup(t *testing.T, platform c.Platform) *fixture {
 		return Receipt{Target: target, TaskID: target.OperationID, ObservedAt: time.Now(), Completed: true, PowerState: power, SessionRevoked: true, InterruptionObserved: f.interrupted}, nil
 	}
 	f.Recovery = func(context.Context, Record) (Recovery, error) {
-		return Recovery{Window: w, Current: f.after, ObservedAt: time.Now(), CredentialsRevoked: f.revoked, ProbePassed: f.probe, ControllerAudit: f.state.Guest.AuditID}, nil
+		return Recovery{Window: w, Current: f.after, ObservedAt: time.Now(), CredentialsRevoked: f.revoked, ProbePassed: f.probe, ProbeValidUntil: time.Now().Add(time.Minute), ControllerAudit: f.state.Guest.AuditID}, nil
 	}
 	return f
 }
@@ -237,4 +237,63 @@ func TestFences(t *testing.T) {
 	f.expect(t, Stopping, nil)
 	f.permitValue.RequestUID = guid(99)
 	f.expect(t, "", ErrDenied)
+}
+
+func TestWithdrawnReceiptNeedsFreshChallenge(t *testing.T) {
+	for _, bad := range []string{"same-audit", "same-challenge", "old-observation", "fresh"} {
+		t.Run(bad, func(t *testing.T) {
+			f := setup(t, c.Cloud)
+			f.expect(t, Stopping, nil)
+			f.expect(t, Starting, nil)
+			f.expect(t, Checking, nil)
+			old := f.expect(t, Checking, nil)
+			f.state.Grant.Assurance.CollectionID = id(70)
+			f.state.Guest.Assurance = f.state.Grant.Assurance
+			prior := f.state
+			recoverLive := f.Recovery
+			f.Recovery = func(ctx context.Context, j Record) (Recovery, error) {
+				live, err := recoverLive(ctx, j)
+				live.AuditWithdrawn = j.AfterAudit == old.AfterAudit
+				if live.AuditWithdrawn {
+					live.ControllerAudit = ""
+				}
+				return live, err
+			}
+			f.publish = func(ctx context.Context, target nv.Target) error {
+				if err := f.collect(ctx, target); err != nil {
+					return err
+				}
+				f.state.Grant.Assurance.CollectionID = id(71)
+				switch bad {
+				case "same-audit":
+					f.state.Guest.AuditID = old.AfterAudit
+				case "same-challenge":
+					f.state.Grant.Assurance = prior.Grant.Assurance
+				case "old-observation":
+					f.state.Guest.ObservedAt = prior.Guest.ObservedAt
+				}
+				f.state.Guest.Assurance = f.state.Grant.Assurance
+				return nil
+			}
+			seq := f.sequence
+			if bad != "fresh" {
+				if j := f.expect(t, Checking, ErrEvidence); j.AfterAudit != old.AfterAudit || f.sequence != seq+1 {
+					t.Fatal("did not challenge again or changed the ledger on invalid evidence")
+				}
+				return
+			}
+			next := f.expect(t, Checking, nil)
+			if next.AfterAudit == old.AfterAudit || next.NewBootID != old.NewBootID || f.sequence != seq+1 {
+				t.Fatal("no independent audit")
+			}
+			f.accepted = false
+			f.expect(t, Checking, ErrEvidence)
+			f.accepted = true
+			f.expect(t, Complete, nil)
+			f.expect(t, Complete, nil)
+			if f.stops != 1 || f.starts != 1 || f.sequence != seq+1 {
+				t.Fatal("reopened maintenance")
+			}
+		})
+	}
 }

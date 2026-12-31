@@ -155,7 +155,40 @@ func (s *session) CreateVM(ctx context.Context, req c.CreateRequest) c.Receipt {
 	if len(q.Bootstrap) > s.route.MaxBootstrapBytes || q.Digest() != p.PayloadSHA256 {
 		return deny
 	}
-	return receipt(s.execute(ctx, q))
+	result, err := s.execute(ctx, q)
+	// Only the direct pre-claim refusal with confirmed revocation proves
+	// non-dispatch. Wrapped errors and conflicting results remain uncertain.
+	if err == g.ErrCreateNotDispatched && result == (g.Result{}) {
+		return deny
+	}
+	submitted := receipt(result, err)
+	if submitted.Outcome() == c.Accepted && s.route.Scope.Platform == c.Cloud {
+		clear(q.Bootstrap)
+		s.observePending(ctx, p, submitted.TaskID())
+	}
+	return submitted
+}
+
+// Capabilities checked the VM before submission. While the route remains
+// current, give the Gateway one opportunity to capture the new disk and tag
+// under a separate read grant. Only the Gateway can advance its evidence.
+// This observation can neither change the submission receipt nor retry it.
+func (s *session) observePending(ctx context.Context, p g.Permit, task string) {
+	if ctx.Err() != nil || s.evidence == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	rows, err := s.evidence(ctx)
+	if err != nil {
+		return
+	}
+	for _, row := range rows {
+		if row.PendingCreate(p, task) {
+			_, _ = s.lookup(ctx)
+			return
+		}
+	}
 }
 
 func (s *session) InspectRetirement(ctx context.Context, b c.Binding) (c.RecycleTarget, c.Reason) {
@@ -167,8 +200,15 @@ func (s *session) InspectRetirement(ctx context.Context, b c.Binding) (c.Recycle
 	if err != nil || v == nil || r != (g.Result{Outcome: c.Completed, Recycle: v}) || v.Binding != b || v.ImageID != s.route.ImageID || v.RootVolumeUUID == "" || v.RootVolumeUUID == b.VMUUID || (v.State != c.Present && v.State != c.InRecycleBin) {
 		return c.RecycleTarget{}, c.InvalidResponse
 	}
+	if original, ok := ctx.Value(retiringTarget{}).(c.RecycleTarget); ok && *v != original {
+		return c.RecycleTarget{}, c.InvalidResponse
+	}
 	return *v, c.NoFailure
 }
+
+// Carry the exact inventory to the final read in vm.ClaimRetirement.
+// Never attach this per-operation correlation to a pooled session.
+type retiringTarget struct{}
 
 // ClaimRetirement rechecks this exact inventory before the controller persists
 // its CAS. The independent Gateway claim still fences the platform mutation.
@@ -183,10 +223,11 @@ func (s *session) RetireVM(ctx context.Context, op c.Operation) c.Receipt {
 	}
 	t := g.Target{Action: g.RetireVM, RootUUID: v.RootVolumeUUID}
 	p, e := s.selectPermit(ctx, t)
-	if e != nil || p.Target.RootUUID != v.RootVolumeUUID || vm.ClaimRetirement(ctx, op) != c.Allowed {
+	q := g.Command{Target: p.Target}
+	if e != nil || p.Target.RootUUID != v.RootVolumeUUID || p.Target.OperationID != op.ID || q.Digest() != p.PayloadSHA256 {
 		return deny
 	}
-	return receipt(s.perform(ctx, t))
+	return receipt(s.execute(context.WithValue(ctx, retiringTarget{}, v), q))
 }
 
 func (s *session) BootstrapTag(ctx context.Context, d vm.Delivery, account, tag string, remove bool) (vm.CopyState, error) {
@@ -198,6 +239,9 @@ func (s *session) BootstrapTag(ctx context.Context, d vm.Delivery, account, tag 
 		t.Action, t.ReadOf = g.RemoveTag, ""
 	}
 	r, err := s.perform(ctx, t)
+	if err == g.ErrRemovalNotDispatched && r == (g.Result{}) {
+		return vm.CopyUnknown, vm.ErrRemovalNotAttempted
+	}
 	if err != nil {
 		return vm.CopyUnknown, g.ErrUncertain
 	}

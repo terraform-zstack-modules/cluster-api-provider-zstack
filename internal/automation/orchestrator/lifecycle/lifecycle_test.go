@@ -193,3 +193,60 @@ func TestPreparedCancellation(t *testing.T) {
 		t.Fatal("late VM")
 	}
 }
+
+func TestCancellationClaimCAS(t *testing.T) {
+	ctx := t.Context()
+	scheme := runtime.NewScheme()
+	if err := infra.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	rec := vm.CreateRecord{State: vm.Claimed, Delivery: vm.DeliveryVersion{SecretUID: "bootstrap", ResourceVersion: "42", Channel: vm.UserData}}
+	rec.Intent.Operation.ID = "operation"
+	raw, err := vm.EncodeCreateRecord(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	z := &infra.ZStackMachine{ObjectMeta: meta.ObjectMeta{Namespace: demo, Name: "worker", UID: "worker-infrastructure", Finalizers: []string{infra.MachineFinalizer}, Annotations: map[string]string{infra.CreateJournalAnnotation: raw, infra.InstanceBindingAnnotation: "binding"}}}
+	a := Controller{API: fake.NewClientBuilder().WithScheme(scheme).WithObjects(z).Build()}
+	read := func() *infra.ZStackMachine {
+		current := &infra.ZStackMachine{}
+		if err := a.API.Get(ctx, client.ObjectKeyFromObject(z), current); err != nil {
+			t.Fatal(err)
+		}
+		return current
+	}
+	var o original
+	o.Create = rec.Intent.Operation
+	o.z = read()
+	if unsubmitted(o.z, rec) || !sealCandidate(o.z, rec) {
+		t.Fatal("claim classification")
+	}
+	late := read()
+	late.Labels = map[string]string{"concurrent": "writer"}
+	if a.API.Update(ctx, late) != nil || a.rejectCreate(ctx, o) == nil {
+		t.Fatal("lost concurrent write")
+	}
+	o.z = read()
+	if a.rejectCreate(ctx, o) != nil {
+		t.Fatal("sealed claim")
+	}
+	saved := read()
+	after, err := vm.ReadCreateRecord(saved)
+	if err != nil || after.State != vm.Rejected || after.Intent != rec.Intent || after.Delivery != (vm.DeliveryVersion{}) || unsubmitted(saved, after) || !sealCandidate(saved, after) {
+		t.Fatal("rejection still requires gateway proof")
+	}
+	rec.Delivery = vm.DeliveryVersion{}
+	if sealCandidate(saved, rec) {
+		t.Fatal("legacy claim")
+	}
+	for _, phase := range []string{"Polling", "Verifying", "Confirmed", "Blocked", "Rejected", "Uncertain"} {
+		saved.Status.Operation = &infra.OperationReceipt{ID: rec.Intent.Operation.ID, Type: "Create", Phase: phase}
+		if sealCandidate(saved, after) != (phase == "Blocked" || phase == "Rejected" || phase == "Uncertain") {
+			t.Fatalf("unexpected classification %s", phase)
+		}
+		saved.Status.Operation.TaskID = "late"
+		if sealCandidate(saved, after) {
+			t.Fatal("late task")
+		}
+	}
+}

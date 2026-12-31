@@ -36,6 +36,49 @@ import (
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/vm"
 )
 
+func TestObserverImageIdentity(t *testing.T) {
+	const imported = "docker.io/library/import-2026-12-29"
+	ds := desired("system")
+	ds.UID = "controller"
+	owner := meta.NewControllerRef(ds, apps.SchemeGroupVersion.WithKind("DaemonSet"))
+	pod := &core.Pod{
+		ObjectMeta: meta.ObjectMeta{UID: "pod", OwnerReferences: []meta.OwnerReference{*owner}},
+		Spec:       ds.Spec.Template.Spec,
+		Status:     core.PodStatus{Phase: core.PodRunning},
+	}
+	for _, c := range pod.Spec.Containers {
+		pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, core.ContainerStatus{
+			Name: c.Name, Image: probe, ImageID: configID, Ready: true,
+			State: core.ContainerState{Running: &core.ContainerStateRunning{}},
+		})
+	}
+	for _, tc := range []struct {
+		image, id string
+		valid     bool
+	}{
+		{probe, configID, true},
+		{probe, "containerd://" + manifest, true},
+		{probe, "registry.k8s.io/e2e-test-images/busybox@" + manifest, true},
+		{probe, imported + "@" + manifest, true},
+		{probe, imported, false},
+		{probe, probe, false},
+		{probe, imported + "@" + configID, false},
+		{probe, imported + "@sha256:" + strings.Repeat("0", 64), false},
+		{probe, "docker.io/library/import-2026-12-30@" + manifest, false},
+		{probe, "example.invalid/" + imported + "@" + manifest, false},
+		{"example.invalid/other", imported + "@" + manifest, false},
+	} {
+		for i := range pod.Status.ContainerStatuses {
+			got := pod.DeepCopy()
+			got.Status.ContainerStatuses[i].Image = tc.image
+			got.Status.ContainerStatuses[i].ImageID = tc.id
+			if validObserver(got, ds, "system") != tc.valid {
+				t.Errorf("container %d image=%q id=%q: expected validity %v", i, tc.image, tc.id, tc.valid)
+			}
+		}
+	}
+}
+
 func TestObserverInstall(t *testing.T) {
 	env := envtest.Environment{UseExistingCluster: new(false)}
 	cfg, err := env.Start()

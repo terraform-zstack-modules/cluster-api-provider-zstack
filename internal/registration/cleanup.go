@@ -18,6 +18,7 @@ package registration
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -140,11 +141,16 @@ func (p proof) checked(ctx context.Context) bool {
 	if a.Assurance == (CleanupAssurance{}) && o.Assurance == (CleanupAssurance{}) && o.AuditID == "" && o.PlatformChannel == "" {
 		return !required
 	}
+	return confirm != nil && p.paired() && confirm(ctx, p)
+}
+
+func (p proof) paired() bool {
+	a, o := p.Grant, p.Guest
 	x := a.Assurance
-	return confirm != nil && x == o.Assurance && wire.ValidBoot(x.BootID) && strings.TrimSpace(x.Revision) != "" &&
+	return x == o.Assurance && wire.ValidBoot(x.BootID) && strings.TrimSpace(x.Revision) != "" &&
 		(x.Mode == "RegisteredNode" || x.Mode == "PinnedNode" || x.Mode == "HostWitness") &&
 		uuid.MatchString(x.CollectionID) && uuid.MatchString(o.AuditID) && a.NodeUID != "" &&
-		(o.PlatformChannel == wire.Present || o.PlatformChannel == wire.Absent) && confirm(ctx, p)
+		(o.PlatformChannel == wire.Present || o.PlatformChannel == wire.Absent)
 }
 
 func decode(root *os.Root, path string, out any) bool {
@@ -161,6 +167,18 @@ func decode(root *os.Root, path string, out any) bool {
 }
 
 func (s Store) proof(ctx context.Context, d vm.Delivery) (proof, error) {
+	p, err := s.mounted(ctx, d)
+	if err != nil {
+		return proof{}, err
+	}
+	if !p.checked(ctx) || !time.Now().Before(p.Guest.ValidUntil) {
+		return proof{}, identity.ErrAccessDenied
+	}
+	return p, nil
+}
+
+// mounted only screens local inputs. It cannot authorize a platform action.
+func (s Store) mounted(ctx context.Context, d vm.Delivery) (proof, error) {
 	g, err := s.current(ctx)
 	m, ok := ctx.Value(machineKey{}).(machineClaim)
 	b := d.Create.Binding
@@ -176,10 +194,90 @@ func (s Store) proof(ctx context.Context, d vm.Delivery) (proof, error) {
 	defer func() { _ = root.Close() }()
 	var p proof
 	if !decode(root, b.VMUUID+".grant.json", &p.Grant) || !decode(root, b.VMUUID+".guest.json", &p.Guest) ||
-		!p.valid(g, m, d, time.Now()) || !p.checked(ctx) || !time.Now().Before(p.Guest.ValidUntil) {
+		!p.valid(g, m, d, time.Now()) {
 		return proof{}, identity.ErrAccessDenied
 	}
 	return p, nil
+}
+
+type cleanupTurnKey struct{}
+
+type cleanupAdmission func(context.Context, func(context.Context) (string, error)) (string, error)
+
+type cleanupTurn struct {
+	store Store
+	enter cleanupAdmission
+}
+
+// WithCleanupTurn is only used after BindCleanup requires a live verifier.
+func (s Store) WithCleanupTurn(ctx context.Context, enter cleanupAdmission) context.Context {
+	if confirm, _ := ctx.Value(liveCleanup{}).(ConfirmCleanup); confirm == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, cleanupTurnKey{}, cleanupTurn{s, enter})
+}
+
+var ErrCleanupBusy = errors.New("CleanupTurnBusy")
+
+// RunRetirement takes the same site turn as RunCleanup before any tenant
+// session is acquired. It supplies no grant: the controller rechecks the
+// handoff or resumes a prior claim read-only within this turn.
+func RunRetirement(ctx context.Context, work func(context.Context) error) error {
+	turn, managed := ctx.Value(cleanupTurnKey{}).(cleanupTurn)
+	if !managed {
+		return work(ctx)
+	}
+	if turn.enter == nil || ctx.Err() != nil {
+		return ErrCleanupBusy
+	}
+	entered := false
+	_, err := turn.enter(ctx, func(owned context.Context) (string, error) {
+		if entered || owned.Err() != nil {
+			return "", ErrCleanupBusy
+		}
+		entered = true
+		return "", work(owned)
+	})
+	if !entered && err == nil {
+		return ErrCleanupBusy
+	}
+	return err
+}
+
+// RunCleanup keeps inspection and revocation in one admission. No pair is
+// cached: the channel must reopen and confirm live evidence on every check.
+func RunCleanup(ctx context.Context, uid, node types.UID, record vm.CreateRecord, work func(context.Context) string) (reason, deferredAudit string) {
+	turn, managed := ctx.Value(cleanupTurnKey{}).(cleanupTurn)
+	if !managed {
+		return work(ctx), ""
+	}
+	if turn.enter == nil || ctx.Err() != nil || uid == "" || record.State != vm.Claimed {
+		return vm.CleanupUnverified, ""
+	}
+	d := vm.Delivery{
+		Create: record.Intent.Operation, Version: record.Delivery,
+		ImageID: record.Parameters.ImageID, NetworkID: record.Parameters.NetworkID,
+	}
+	p, err := turn.store.mounted(ctx, d)
+	if err != nil || !p.paired() || p.Grant.Cancel || p.Grant.Ref.MachineInfrastructureUID != uid || p.Grant.NodeUID != node {
+		return vm.CleanupUnverified, ""
+	}
+	entered := false
+	reason, err = turn.enter(ctx, func(owned context.Context) (string, error) {
+		entered = true
+		return work(owned), nil
+	})
+	if err == ErrCleanupBusy && !entered && ctx.Err() == nil {
+		// A scheduled retry is not a new verification. Only identify the
+		// previously observed audit when both files are still live and unchanged.
+		if latest, e := turn.store.mounted(ctx, d); e == nil && latest == p && ctx.Err() == nil {
+			return vm.CleanupUnverified, p.Guest.AuditID
+		}
+	}
+	if err != nil {
+		return vm.CleanupUnverified, ""
+	}
+	return reason, ""
 }
 
 func (p proof) valid(g grant, m machineClaim, d vm.Delivery, now time.Time) bool {
@@ -204,7 +302,9 @@ func (p proof) Read(_ context.Context, d vm.Delivery) (vm.CleanupEvidence, error
 		return none, identity.ErrAccessDenied
 	}
 	e := vm.CleanupEvidence{Delivery: d, Protected: o.Protected, NodeUID: o.NodeUID, DeliveryStopped: o.DeliveryStopped,
-		Isolated: o.Isolated, CredentialsInvalid: o.CredentialsInvalid}
+		Isolated: o.Isolated, CredentialsInvalid: o.CredentialsInvalid,
+		AwaitingStopStart: p.Grant.Ref == o.Ref && o.Ref.Method == cleanupStopStart && p.Grant.MaintenanceApproved &&
+			!p.Grant.Cancel && !o.StopStartVerified && o.PlatformChannel == wire.Absent && o.OriginalChannel == wire.Present}
 	switch o.OriginalChannel {
 	case wire.Present:
 		e.Guest = vm.CopyReadable
@@ -274,7 +374,11 @@ func (ch channel) currentMachine(ctx context.Context, m machineClaim, p proof) b
 }
 
 func (ch channel) open(ctx context.Context, d vm.Delivery) (vm.CleanupChannel, error) {
-	p, err := ch.store.proof(ctx, d)
+	// Pin the mounted pair without issuing a live authorization here. Both
+	// adapters invoke Resolve before reading the guest or platform and again
+	// after the platform read, before applying any action. Each invocation
+	// independently verifies the live authority and the same mounted pair.
+	p, err := ch.store.mounted(ctx, d)
 	if err != nil {
 		return nil, err
 	}

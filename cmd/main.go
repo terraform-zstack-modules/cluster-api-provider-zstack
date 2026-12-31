@@ -242,6 +242,8 @@ func main() {
 		Authorize:           store.Authorize,
 		CheckMachine:        control.CheckMachine,
 		CleanupFor:          store.CleanupFor(sessions),
+		ConfirmHandoff:      control.Handoff,
+		RecheckHandoff:      control.Recheck,
 		AuthorizeCreate:     store.AuthorizeCreate,
 		AuthorizeRetirement: store.AuthorizeRetirement,
 		Sessions:            sessions,

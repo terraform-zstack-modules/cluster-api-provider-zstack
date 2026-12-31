@@ -35,6 +35,7 @@ import (
 	infra "github.com/terraform-zstack-modules/cluster-api-provider-zstack/api/v1alpha1"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/approval"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/cni"
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/gateway"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/lease"
 	flow "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/orchestrator"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/orchestrator/compute"
@@ -53,8 +54,11 @@ import (
 var errInvalid = errors.New("InvalidAutomationProfile")
 
 type Maintenance interface {
+	PowerPending(context.Context, approval.Target) (power, checking bool, err error)
+	PrepareRecovery(context.Context, *approval.Plan, lease.Lease, reg.History) (bool, error)
 	Resume(context.Context, *approval.Plan, lease.Lease, reg.History) (bool, error)
 	Confirm(context.Context, registration.CleanupFiles) bool
+	PrepareObserver(context.Context, *approval.Plan, lease.Lease, reg.History) error
 	Maintain(context.Context, *approval.Plan, lease.Lease, reg.History) (bool, error)
 }
 
@@ -62,7 +66,24 @@ type site struct {
 	flow.Access
 	entry       endpoint.Controller
 	maintenance Maintenance
+	loadPower   func(context.Context, types.UID) (*approval.Plan, lease.Lease, reg.History, error)
 	life        *lifecycle.Controller
+}
+
+func (s site) PowerPending(ctx context.Context, ref approval.Target) (power, checking bool, err error) {
+	return s.maintenance.PowerPending(ctx, ref)
+}
+
+func (s site) PowerBinding(ctx context.Context, ref approval.Target) (flow.Binding, error) {
+	p, l, h, err := s.loadPower(ctx, ref.UID)
+	return flow.Binding{Plan: p, Lease: l, History: h}, err
+}
+
+func (s site) PrepareRecovery(ctx context.Context, b flow.Binding) (bool, error) {
+	return s.maintenance.PrepareRecovery(ctx, b.Plan, b.Lease, b.History)
+}
+func (s site) ResumePower(ctx context.Context, b flow.Binding) (bool, error) {
+	return s.maintenance.Resume(ctx, b.Plan, b.Lease, b.History)
 }
 
 func (s site) Resume(ctx context.Context, b flow.Binding) (bool, error) {
@@ -74,6 +95,9 @@ func (s site) Resume(ctx context.Context, b flow.Binding) (bool, error) {
 func (s site) Attach(ctx context.Context, b flow.Binding) (bool, error) {
 	return s.entry.Attach(ctx, b.Plan, b.Lease, b.History)
 }
+func (s site) PrepareObserver(ctx context.Context, b flow.Binding) error {
+	return s.maintenance.PrepareObserver(ctx, b.Plan, b.Lease, b.History)
+}
 func (s site) Maintain(ctx context.Context, b flow.Binding) (bool, error) {
 	return s.maintenance.Maintain(ctx, b.Plan, b.Lease, b.History)
 }
@@ -81,13 +105,16 @@ func (s site) credentials(ctx context.Context, p *approval.Plan, l lease.Lease, 
 	w, err := s.Workload(ctx, flow.Binding{Plan: p, Lease: l, History: h})
 	return w.Network, w.Authority, err
 }
-func (s site) probe(ctx context.Context, p *approval.Plan, l lease.Lease, h reg.History) (readiness.State, error) {
+func (s site) probe(ctx context.Context, p *approval.Plan, l lease.Lease, h reg.History, running time.Time, prepare bool) (readiness.State, time.Time, error) {
 	w, err := s.Workload(ctx, flow.Binding{Plan: p, Lease: l, History: h})
 	if err != nil {
-		return readiness.State{}, errInvalid
+		return readiness.State{}, time.Time{}, errInvalid
 	}
 	defer clear(w.Authority.Key)
-	return w.Monitor.Reprobe(ctx, w.Authority)
+	if prepare {
+		return readiness.State{}, time.Time{}, w.Monitor.PrepareAfter(ctx, w.Authority, running)
+	}
+	return w.Monitor.QueryAfter(ctx, running)
 }
 
 type Manager struct {
@@ -96,6 +123,8 @@ type Manager struct {
 	Flow     flow.Flow
 	Entry    flow.Entry
 	Confirm  registration.ConfirmCleanup
+	Handoff  controller.HandoffVerifier
+	Recheck  controller.HandoffRecheck
 }
 
 // Open must run before the cluster and machine controllers copy their store.
@@ -110,6 +139,8 @@ func Open(api client.Client, store registration.Store, ns, dir string) (Manager,
 		return Manager{}, errInvalid
 	}
 	var router compute.Router
+	p.Service.Coordination = gateway.NewCoordination(p.Site)
+	p.Entry.Engine.Coordination = p.Service.Coordination
 	registrationLoop := p.Entry.Engine.Pool.Registration
 	registrationLoop.Resolver.Catalog = func(ctx context.Context, ref approval.Target, q cloud.CatalogQuery) error {
 		return router.Catalog(ctx, ref, q)
@@ -121,7 +152,7 @@ func Open(api client.Client, store registration.Store, ns, dir string) (Manager,
 	p.Entry.Engine.Retire.Journal = registrationLoop
 	store.CurrentPublication = registrationLoop.CurrentPublication
 	key := p.Authority.Policy
-	router = compute.Router{Store: store, Sites: []compute.Site{{Site: p.Site, Service: p.Service, Journal: p.Authority.Journal, Policy: key, PolicyUID: p.PolicyUID, Binding: p.Binding}}}
+	router = compute.Router{Store: store, Sites: []compute.Site{{Site: p.Site, Service: p.Service, Journal: p.Authority.Journal, Policy: key, PolicyUID: p.PolicyUID, EvidenceUID: p.EvidenceUID, Binding: p.Binding}}}
 	sessions, err := router.Sessions()
 	if err != nil {
 		return Manager{}, errInvalid
@@ -130,7 +161,7 @@ func Open(api client.Client, store registration.Store, ns, dir string) (Manager,
 	s := site{Access: p.Access, entry: endpoint.Controller{API: api, Router: router, Authority: p.Lease, Policy: key, PolicyUID: p.PolicyUID, EvidenceUID: p.EvidenceUID, ImageID: p.ImageID, Origin: p.ListenerURL, Listener: p.Listener, Original: p.Access.Original(registrationLoop)}}
 	s.connect(api, router, &p)
 	p.Entry.Engine.Site = s
-	return Manager{Store: store, Sessions: sessions, Confirm: s.maintenance.Confirm, Entry: p.Entry, Flow: flow.Directory{API: api, Entries: []flow.Entry{p.Entry}}}, nil
+	return Manager{Store: store, Sessions: sessions, Confirm: s.maintenance.Confirm, Handoff: s.life.ConfirmHandoff, Recheck: s.life.RecheckHandoff, Entry: p.Entry, Flow: flow.Directory{API: api, Entries: []flow.Entry{p.Entry}}}, nil
 }
 
 func (m Manager) CheckMachine(ctx context.Context, owner *capi.Cluster, z *infra.ZStackCluster, machine *capi.Machine, obj *infra.ZStackMachine) (context.Context, error) {
@@ -139,12 +170,29 @@ func (m Manager) CheckMachine(ctx context.Context, owner *capi.Cluster, z *infra
 		return scoped, err
 	}
 	scoped, confirm := controller.TrackCleanup(scoped, obj.UID, m.Confirm)
-	return m.Store.BindCleanup(scoped, confirm)
+	scoped, err = m.Store.BindCleanup(scoped, confirm)
+	if err != nil {
+		return nil, err
+	}
+	return m.Store.WithCleanupTurn(scoped, func(ctx context.Context, work func(context.Context) (string, error)) (string, error) {
+		reason, err := gateway.Exclusive(ctx, m.Entry.Engine.Coordination, work)
+		if err == gateway.ErrDenied && ctx.Err() == nil {
+			return "", registration.ErrCleanupBusy
+		}
+		return reason, err
+	}), nil
 }
 
 func (s *site) connect(api client.Client, router compute.Router, p *flow.Prepared) {
 	if p.AllowCancellationRoute {
 		entry := s.entry
+		s.CancelCandidate = func(ctx context.Context, b flow.Binding) (netip.Addr, error) {
+			address, err := entry.RetirementCandidate(ctx, b.Lease, b.History)
+			if err != nil {
+				return netip.Addr{}, errInvalid
+			}
+			return netip.ParseAddr(address)
+		}
 		s.CancelAddress = func(ctx context.Context, b flow.Binding) (netip.Addr, error) {
 			member, err := entry.CancelMember(ctx, b.Lease, b.History)
 			ip, e := netip.ParseAddr(member.Address)
@@ -164,6 +212,7 @@ func (s *site) connect(api client.Client, router compute.Router, p *flow.Prepare
 		Addresses: p.Lease, Policy: p.Authority.Policy, PolicyUID: p.PolicyUID, EvidenceUID: p.EvidenceUID, CancelUID: p.CancelUID, ProbeJournal: p.ProbeJournal, Site: p.Site, Owner: p.Owner}
 	guestLoop.Cancellation = life.Cancellation
 	s.maintenance = &guestLoop
+	s.loadPower = guestLoop.Load
 	s.life = &life
 	p.Entry.Engine.Pool.Inspect = life.Inspect
 	p.Entry.Engine.Retire.Source = life

@@ -55,7 +55,7 @@ type Platform struct {
 // authorization controller can publish permits. Duplicate matches fail closed.
 func (p Platform) Resolve(ctx context.Context, t Target) (Permit, error) {
 	v, err := p.projection(ctx, t)
-	if err != nil || !p.secrets(ctx) {
+	if err != nil || !p.secrets(ctx) || ctx.Value(beforeDispatch{}) == true && !p.allowRead(ctx, v) {
 		return Permit{}, ErrDenied
 	}
 	return v, nil
@@ -228,6 +228,7 @@ func receipt(r c.Receipt) (Result, error) {
 }
 
 type backend interface {
+	GatewayPowerRead(context.Context, c.Binding, bool) ([]c.Instance, bool, c.Reason)
 	GatewayTag(context.Context, vm.Delivery, string, bool, func() bool) (vm.CopyState, error)
 	GatewayJob(context.Context, c.Operation, string) c.Receipt
 	GatewayPower(context.Context, c.Binding, bool, string) c.Receipt
@@ -273,6 +274,20 @@ func perform(ctx context.Context, api c.Compute, p Permit, q Command, current fu
 	return observeOrMaintain(ctx, api, p, t, current)
 }
 
+func readPower(ctx context.Context, svc backend, b c.Binding, start bool, current func() bool) (Result, error) {
+	rows, pending, reason := svc.GatewayPowerRead(ctx, b, start)
+	if reason != c.NoFailure || !current() {
+		return Result{}, ErrUncertain
+	}
+	if pending && len(rows) == 0 {
+		return Result{PowerPending: true}, nil
+	}
+	if pending || len(rows) != 1 || rows[0].Binding != b || !rows[0].Protected || rows[0].State != c.Present {
+		return Result{}, ErrUncertain
+	}
+	return Result{Outcome: c.Completed, Instance: &rows[0]}, nil
+}
+
 func observeOrMaintain(ctx context.Context, api c.Compute, p Permit, t Target, current func() bool) (Result, error) {
 	b := t.Create.Binding
 	svc, ok := api.(backend)
@@ -292,6 +307,9 @@ func observeOrMaintain(ctx context.Context, api c.Compute, p Permit, t Target, c
 			return Result{}, ErrUncertain
 		}
 		return Result{Outcome: c.Completed, PlatformCopy: state}, nil
+	}
+	if t.Action == ReadOriginal && power(t) {
+		return readPower(ctx, svc, b, t.ReadOf == StartVM, current)
 	}
 	rows, reason := api.LookupVM(ctx, b)
 	// A negative inventory may only inform the original create probe.
@@ -323,8 +341,18 @@ func settle(ctx context.Context, api c.Compute, op c.Operation, submitted c.Rece
 	if !valid(compact, id) {
 		return Result{}, ErrUncertain
 	}
-	bounded, stop := context.WithTimeout(ctx, 5*time.Second)
+	budget := 5 * time.Second
+	if op.Binding.Scope.Platform == c.Cloud && op.Action == c.Create {
+		// Some Cloud creates finish just past five seconds. Keep the original
+		// session long enough to capture the task result before logout.
+		budget = 8 * time.Second
+	}
+	bounded, stop := context.WithTimeout(ctx, budget)
 	defer stop()
+	// The final tick and the timeout can become runnable together. A live
+	// policy read may also consume the remainder of the observation window.
+	deadline, _ := bounded.Deadline()
+	active := func() bool { return bounded.Err() == nil && time.Now().Before(deadline) }
 	tick := time.NewTicker(250 * time.Millisecond)
 	defer tick.Stop()
 	for {
@@ -332,7 +360,7 @@ func settle(ctx context.Context, api c.Compute, op c.Operation, submitted c.Rece
 		case <-bounded.Done():
 			return receipt(submitted)
 		case <-tick.C:
-			if !current() {
+			if !active() || !current() || !active() {
 				return receipt(submitted)
 			}
 			var r c.Receipt

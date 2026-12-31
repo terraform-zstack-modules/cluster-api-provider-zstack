@@ -88,6 +88,12 @@ func (l *ledger) Withdraw(context.Context, approval.Target, string) error { retu
 func (l *ledger) Observe(context.Context, approval.Target) (r.Snapshot, error) {
 	return l.Snapshot, nil
 }
+func (l *ledger) RecordHandoff(_ context.Context, s r.Snapshot) error {
+	if len(s.Machines) != 0 || l.Revision != s.Revision {
+		return r.ErrDenied
+	}
+	return nil
+}
 func (l *ledger) Apply(_ context.Context, w r.Work) error {
 	if w.Phase != r.Fence || w.Target != l.Target {
 		return r.ErrDenied

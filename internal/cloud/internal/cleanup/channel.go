@@ -95,13 +95,15 @@ func (ch Channel) resolve(ctx context.Context, d vm.Delivery) (Grant, error) {
 	}
 	g, err := ch.Controls.Resolve(ctx, d)
 	if err != nil || g.Delivery != d || !g.FullRead ||
-		(g.Access != "Gateway" && (g.Access != "Native" || ch.Platform != c.Cloud)) ||
+		(g.Access != gatewayAccess && (g.Access != "Native" || ch.Platform != c.Cloud)) ||
 		g.ConnectionSecret == "" || !validID(g.Account) ||
 		!validID(g.TagUUID) || g.TagUUID == b.VMUUID || g.TagUUID == d.Create.ID || !time.Now().Before(g.ValidUntil) || ctx.Err() != nil {
 		return Grant{}, errDenied
 	}
 	return g, nil
 }
+
+const gatewayAccess = "Gateway"
 
 type action uint8
 
@@ -147,6 +149,13 @@ type projectedTag interface {
 	BootstrapTag(context.Context, vm.Delivery, string, string, bool) (vm.CopyState, error)
 }
 
+// Only a controlled forward removal can prove a skipped write. A generic
+// error even on the preliminary read can include an unconfirmed logout.
+func skippedRemoval(a action, g Grant, outcome vm.BootstrapOutcome, state vm.CopyState, err error) bool {
+	return a == remove && g.Access == gatewayAccess && !g.Cancel && outcome == vm.BootstrapConsumed &&
+		state == vm.CopyUnknown && err == vm.ErrRemovalNotAttempted
+}
+
 func (ch Channel) run(ctx context.Context, d vm.Delivery, a action) (vm.CleanupEvidence, error) {
 	var none vm.CleanupEvidence
 	g, err := ch.resolve(ctx, d)
@@ -174,17 +183,23 @@ func (ch Channel) run(ctx context.Context, d vm.Delivery, a action) (vm.CleanupE
 	opErr := errUnavailable
 	err = ch.Pool.WithSession(ctx, req, func(ctx context.Context, compute c.Compute) {
 		backend := ch.Borrow(compute)
+		var notAttempted bool
 		if remote, ok := compute.(projectedTag); ok {
-			if g.Access != "Gateway" {
+			if g.Access != gatewayAccess {
 				return
 			}
 			state, e := remote.BootstrapTag(ctx, d, g.Account, g.TagUUID, false)
+			if skippedRemoval(a, g, guest.Outcome, state, e) {
+				opErr = vm.ErrRemovalNotAttempted
+				return
+			}
 			if e != nil || (state != vm.CopyReadable && state != vm.CopyUnreadable) {
 				return
 			}
 			guest.Platform = state
 			backend = Backend{Delete: func(ctx context.Context, tag, _ string) error {
-				_, e := remote.BootstrapTag(ctx, d, g.Account, tag, true)
+				reply, e := remote.BootstrapTag(ctx, d, g.Account, tag, true)
+				notAttempted = skippedRemoval(a, g, guest.Outcome, reply, e)
 				return e
 			}}
 		} else {
@@ -201,6 +216,9 @@ func (ch Channel) run(ctx context.Context, d vm.Delivery, a action) (vm.CleanupE
 			return
 		}
 		opErr = backend.apply(ctx, ch.Controls.Guest, g, guest, a)
+		if notAttempted {
+			opErr = vm.ErrRemovalNotAttempted
+		}
 	})
 	if err != nil {
 		return none, errUnavailable

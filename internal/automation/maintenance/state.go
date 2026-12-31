@@ -121,13 +121,16 @@ func (j Record) Valid() bool {
 	}
 	switch j.Phase {
 	case Complete:
-		if j.Verified.Before(j.Running) || !compact.MatchString(j.AfterAudit) || j.AfterAudit == j.BeforeAudit || !wire.ValidBoot(j.NewBootID) ||
-			j.NewBootID == j.Original.Subject.BootID || j.SingleControlPlane && !j.InterruptionObserved {
+		if j.Verified.Before(j.Running) || j.AfterAudit == "" {
 			return false
 		}
 		fallthrough
 	case Checking:
-		if j.Running.Before(j.StartClaimed) {
+		if j.Running.Before(j.StartClaimed) || j.SingleControlPlane && !j.InterruptionObserved || j.Phase == Checking && !j.Verified.IsZero() {
+			return false
+		}
+		if (j.AfterAudit != "" || j.NewBootID != "") && (!compact.MatchString(j.AfterAudit) || j.AfterAudit == j.BeforeAudit ||
+			!wire.ValidBoot(j.NewBootID) || j.NewBootID == j.Original.Subject.BootID) {
 			return false
 		}
 		fallthrough
@@ -191,4 +194,28 @@ func (l journal) save(ctx context.Context, cm *core.ConfigMap, j Record) error {
 		return ErrLedger
 	}
 	return nil
+}
+
+// restore rolls back only the exact claim saved by the current writer.
+// Never adopt a newer resource version, even when its contents match.
+// A start refusal retains the stopped VM's task recovered by read-back.
+func (l journal) restore(ctx context.Context, saved *core.ConfigMap, claim, previous Record, cause error) (Record, error) {
+	cm, row, err := l.load(ctx, claim.Machine)
+	if err != nil || saved.UID != l.uid || cm.ResourceVersion != saved.ResourceVersion || row != claim || ctx.Err() != nil {
+		return claim, ErrLedger
+	}
+	switch {
+	case claim.Phase == Stopping && claim.StopTask == "" && previous == (Record{}):
+		delete(cm.Data, claim.Original.Subject.Delivery.Create.Binding.VMUUID)
+		if l.api.Update(ctx, cm) != nil {
+			return claim, ErrLedger
+		}
+	case claim.Phase == Starting && claim.StartTask == "" && previous.Phase == Stopping && previous.Window == claim.Window && previous.StopTask == claim.StopTask:
+		if l.save(ctx, cm, previous) != nil {
+			return claim, ErrLedger
+		}
+	default:
+		return claim, ErrLedger
+	}
+	return previous, cause
 }

@@ -30,6 +30,7 @@ import (
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/cleanup"
 	g "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/gateway"
 	nv "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/nodeverify"
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/orchestrator/guest"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/orchestrator/guest/policy"
 	r "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/retirement"
 	c "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/contracts"
@@ -37,55 +38,82 @@ import (
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/vm"
 )
 
-func (a Controller) machine(ctx context.Context, f *frame, o original) (r.Machine, error) {
-	m := r.Machine{Original: o.original(), Receipt: o.receipt(), Claim: o.Retirement}
-	if o.never {
-		return r.Machine{Original: o.original(), NeverSubmitted: true}, nil
-	}
-	if m.Claim != nil {
-		return a.retired(ctx, f, o, m)
-	}
-	if o.machine == nil || o.z == nil || f.h.Revision == "" {
-		return m, r.ErrUnknown
-	}
-	w, err := a.window(ctx, f.Binding, m.Create)
-	if err != nil {
-		return m, err
-	}
-	for _, deadline := range []time.Time{w.Closes, w.ValidUntil} {
-		if deadline.Before(f.ValidUntil) {
-			f.ValidUntil = deadline
+func (a Controller) machines(ctx context.Context, f *frame) error {
+	var keys []guest.TargetKey
+	for _, o := range f.rows {
+		m := r.Machine{Original: o.original(), Receipt: o.receipt(), Claim: o.Retirement}
+		switch {
+		case o.never:
+			m = r.Machine{Original: o.original(), NeverSubmitted: true}
+		case m.Claim != nil:
+			retired, err := a.retired(ctx, f, o, m)
+			if err != nil {
+				return err
+			}
+			m = retired
+		default:
+			if o.machine == nil || o.z == nil || string(o.z.UID) != o.MachineInfrastructureUID || f.h.Revision == "" {
+				return r.ErrUnknown
+			}
+			w, err := a.window(ctx, f.Binding, m.Create)
+			if err != nil {
+				return err
+			}
+			for _, deadline := range []time.Time{w.Closes, w.ValidUntil} {
+				if deadline.Before(f.ValidUntil) {
+					f.ValidUntil = deadline
+				}
+			}
+			v, err := a.Router.Inventory(ctx, f.Binding, o.Evidence)
+			if err != nil || v.State != c.Present {
+				return r.ErrUnknown
+			}
+			m.Inventory = v
+			keys = append(keys, guest.TargetKey{Infrastructure: client.ObjectKeyFromObject(o.z), Evidence: o.Evidence, Window: w})
 		}
+		f.Originals = append(f.Originals, m.Original)
+		f.Machines[o.Create.ID] = m
 	}
-	v, err := a.Router.Inventory(ctx, f.Binding, o.Evidence)
-	if err != nil || v.State != c.Present {
-		return m, r.ErrUnknown
+	if len(keys) == 0 {
+		return nil
 	}
-	m.Inventory = v
-	t, system, err := a.Guest.Target(ctx, client.ObjectKeyFromObject(o.z))
-	if err != nil || t.Subject.Delivery.Create != m.Create || t.Subject.MachineInfrastructureUID != o.z.UID || system == "" {
-		return m, r.ErrDenied
+	proof, err := a.Guest.Targets(ctx, f.l, f.h, keys, func(key guest.TargetKey, t nv.Target, system types.UID) (bool, error) {
+		id := key.Evidence.Create.ID
+		m := f.Machines[id]
+		if t.Subject.Delivery.Create != m.Create || string(t.Subject.MachineInfrastructureUID) != key.Evidence.MachineInfrastructureUID || system == "" {
+			return false, r.ErrDenied
+		}
+		m.Target = t
+		rec := f.state.Nodes[id]
+		if rec.Target == t && rec.System == system && rec.Approval == key.Window.ApprovalID {
+			m.Drained = rec.Drained
+			m.MemberAbsent = m.Drained && rec.Detached
+		}
+		if m.MemberAbsent {
+			absent, e := a.tag(ctx, f, t, key.Window, false)
+			if e != nil {
+				return false, e
+			}
+			m.Isolated = absent
+		}
+		f.Machines[id] = m
+		return m.Isolated, nil
+	})
+	if err != nil {
+		return err
 	}
-	m.Target = t
-	rec := f.state.Nodes[m.Create.ID]
-	if rec.Target != t || rec.System != system || rec.Approval != w.ApprovalID {
-		return m, nil
+	if len(proof) != len(keys) {
+		return r.ErrDenied
 	}
-	m.Drained = rec.Drained
-	m.MemberAbsent = m.Drained && rec.Detached
-	if !m.MemberAbsent {
-		return m, nil
+	for id, p := range proof {
+		m := f.Machines[id]
+		if m.Target != p.Target {
+			return r.ErrDenied
+		}
+		m.TrustRevoked, m.Evidence = p.Revoked, p.Files
+		f.Machines[id] = m
 	}
-	absent, e := a.tag(ctx, f, t, w, false)
-	if e != nil {
-		return m, e
-	}
-	m.Isolated = absent
-	m.TrustRevoked = absent && a.Guest.Revoked(ctx, t)
-	if m.TrustRevoked {
-		m.Evidence, _ = a.Guest.CleanupFiles(ctx, t)
-	}
-	return m, nil
+	return nil
 }
 
 func (a Controller) tag(ctx context.Context, f *frame, t nv.Target, w policy.Window, remove bool) (bool, error) {
@@ -203,21 +231,25 @@ func (a Controller) retired(ctx context.Context, f *frame, o original, m r.Machi
 // A retained publication proves past cancellation only. It cannot be used
 // as current authorization for a new deletion or another delivery.
 func (a Controller) historyCleanup(ctx context.Context, o original, entry progress, m *r.Machine) bool {
+	files, ok := a.retainedPair(ctx, o)
+	return ok && archived(files, o, entry, m)
+}
+func (a Controller) retainedPair(ctx context.Context, o original) (files reg.CleanupFiles, ok bool) {
 	var sec core.Secret
 	if a.Guest == nil || a.Guest.CleanupUID == "" || a.API.Get(ctx, client.ObjectKey{Namespace: a.Policy.Namespace, Name: cleanup.SecretName}, &sec) != nil || sec.UID != a.Guest.CleanupUID || sec.DeletionTimestamp != nil || sec.Type != core.SecretTypeOpaque {
-		return false
+		return files, false
 	}
-	var files reg.CleanupFiles
+
 	id := o.Create.Binding.VMUUID
 	if _, pending := sec.Data[id+".pending"]; pending {
-		return false
+		return files, false
 	}
 	for suffix, dst := range map[string]any{".grant.json": &files.Grant, ".guest.json": &files.Guest} {
 		if bad, err := strict.UnmarshalStrict(sec.Data[id+suffix], dst); err != nil || len(bad) != 0 {
-			return false
+			return files, false
 		}
 	}
-	return archived(files, o, entry, m)
+	return files, true
 }
 
 func archived(files reg.CleanupFiles, o original, entry progress, m *r.Machine) bool {

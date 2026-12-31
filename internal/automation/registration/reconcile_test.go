@@ -51,6 +51,7 @@ import (
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/approval"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/lease"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/vip"
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud"
 	c "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/contracts"
 	d "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/delivery"
 	reg "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/registration"
@@ -358,6 +359,54 @@ func testPlatform(t *testing.T, api, other, actor, writer client.Client, subject
 	g.Expect(published.Objects).To(Equal(h.Objects))
 	g.Expect(published.ExternalID).To(HaveLen(64))
 	g.Expect(rec.CurrentPublication(ctx, string(ref0.UID), published.Revision)).To(BeTrue())
+	plan, held, current := rec.CurrentPlan(ctx, string(ref0.UID), published.Revision)
+	g.Expect(current).To(BeTrue())
+	g.Expect(plan.Target).To(Equal(ref0))
+	g.Expect(plan.Approvals.Endpoint).To(Equal(held.Approval()))
+	g.Expect(held.ClusterUID).To(Equal(published.ClusterUID))
+	g.Expect(held.InfrastructureUID).To(Equal(published.InfrastructureUID))
+	// Pin the original publication, including fields outside the projection.
+	// Replacing only the historical object set must also fail at the final read.
+	first, err := rec.ReadOriginal(ctx, ref0)
+	g.Expect(err).NotTo(HaveOccurred())
+	tracked := rec
+	reads := &publicationReads{Reader: api}
+	tracked.Resolver.Reader = reads
+	_, _, valid := tracked.CurrentPlanFor(ctx, first)
+	g.Expect(valid).To(BeTrue())
+	g.Expect(reads.leases).To(Equal(2))
+	g.Expect(reads.publications).To(Equal(2))
+	changed := first
+	changed.ExternalID = "different"
+	_, _, valid = rec.CurrentPlanFor(ctx, changed)
+	g.Expect(valid).To(BeFalse())
+	reads.replace = true
+	reads.publications = 0
+	_, _, valid = tracked.CurrentPlanFor(ctx, first)
+	g.Expect(valid).To(BeFalse())
+	g.Expect(reads.publications).To(Equal(2))
+	reads.publications = 0
+	g.Expect(tracked.CurrentPublication(ctx, string(ref0.UID), first.Revision)).To(BeFalse())
+
+	// A single fresh catalog check per published read. A later outage
+	// must invalidate it even when the registration revision is unchanged.
+	online := rec
+	calls := 0
+	online.Resolver.Catalog = func(_ context.Context, target approval.Target, q cloud.CatalogQuery) error {
+		calls++
+		if calls != 1 || target != ref0 || q.AccountUUID != account {
+			return approval.ErrCatalog
+		}
+		return nil
+	}
+	g.Expect(online.CurrentPublication(ctx, string(ref0.UID), published.Revision)).To(BeTrue())
+	g.Expect(calls).To(Equal(1))
+	g.Expect(online.CurrentPublication(ctx, string(ref0.UID), published.Revision)).To(BeFalse())
+	g.Expect(calls).To(Equal(2))
+	missing, empty, current := rec.CurrentPlan(ctx, string(ref0.UID), "wrong-revision")
+	g.Expect(current).To(BeFalse())
+	g.Expect(missing).To(BeNil())
+	g.Expect(empty).To(BeZero())
 	g.Expect(published.Until.After(time.Now().Add(5 * time.Minute))).To(BeTrue())
 	g.Expect(api.Get(ctx, client.ObjectKeyFromObject(volume), volume)).To(Succeed())
 	oldRV := volume.ResourceVersion
@@ -529,4 +578,43 @@ func testMerge(t *testing.T, r Reconciler, entry reg.Projection) {
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(current.secret.ResourceVersion).To(Equal(v.secret.ResourceVersion))
 	g.Expect(current.secret.Data).To(Equal(v.secret.Data))
+}
+
+type publicationReads struct {
+	client.Reader
+	leases, publications int
+	replace              bool
+}
+
+func (r *publicationReads) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := r.Reader.Get(ctx, key, obj, opts...); err != nil {
+		return err
+	}
+	if key.Namespace != site {
+		return nil
+	}
+	switch key.Name {
+	case lease.LedgerName:
+		r.leases++
+	case SecretName:
+		r.publications++
+		if r.replace && r.publications == 2 {
+			secret := obj.(*core.Secret)
+			var rows map[types.UID]History
+			if err := json.Unmarshal(secret.Data[ledgerKey], &rows); err != nil {
+				return err
+			}
+			for _, row := range rows {
+				for k := range row.Objects {
+					row.Objects[k] = "other"
+				}
+			}
+			raw, err := json.Marshal(rows)
+			if err != nil {
+				return err
+			}
+			secret.Data[ledgerKey] = raw
+		}
+	}
+	return nil
 }

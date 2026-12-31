@@ -37,6 +37,8 @@ import (
 )
 
 const maxBody = 2 << 20
+const eventLog = "events.jsonl"
+const abandon = "Abandon"
 const exitReadback = "ExitReadback"
 const inflight = "platform-session"
 
@@ -151,7 +153,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), maxLease)
 	defer cancel()
 	result, ok := s.handle(ctx, q)
-	ok = s.audit(q.Ref, q.Method, ok) && ok
 	// Never log caller-supplied text, credentials, session IDs or payloads.
 	log.Printf("gateway requestSHA256=%s accepted=%t", key(q.Nonce), ok)
 	if !ok {
@@ -174,6 +175,24 @@ func (s *Server) peer(state *tls.ConnectionState) bool {
 func (s *Server) handle(ctx context.Context, q request) (response, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	r, ok := s.handleLocked(ctx, q)
+	// Only the server may emit lifecycle evidence. Keep request completion
+	// in the same critical section as revocation and dispatch.
+	method := q.Method
+	switch method {
+	case issue, activate, execute, revoke, inspect:
+	default:
+		method = "Invalid"
+	}
+	ok = s.audit(q.Ref, method, ok) && ok
+	if !ok && (q.Method == execute || q.Method == activate) {
+		// Even malformed or cancelled attempts preclude a later Abandon.
+		delete(s.loans, q.Ref)
+	}
+	return r, ok
+}
+
+func (s *Server) handleLocked(ctx context.Context, q request) (response, bool) {
 	r := response{Method: q.Method, Nonce: q.Nonce, Version: protocol, Ref: q.Ref, ActiveSessions: new(int)}
 	if q.Version != protocol || q.Ref.Site != s.site || !valid(compact, q.Nonce) || !valid(compact, q.Ref.ID) || ctx.Err() != nil || !s.absent(inflight) {
 		return r, false
@@ -196,22 +215,14 @@ func (s *Server) handle(ctx context.Context, q request) (response, bool) {
 		if q.Proposal != nil {
 			return r, false
 		}
-		if q.Method == revoke {
-			delete(s.loans, q.Ref)
-			if s.absent(q.Ref.ID) && !s.reserve(q.Ref.ID) {
-				return r, false
-			}
-		}
-		_, exists := s.loans[q.Ref]
-		_, err := s.root.Lstat(q.Ref.ID)
 		r.State = "Revoked"
-		return r, !exists && err == nil
+		return r, s.revoked(q.Ref, q.Method == revoke)
 	}
 	if q.Proposal == nil {
 		return r, false
 	}
 	grant := *q.Proposal
-	p, ok := s.approved(ctx, grant)
+	p, ok := s.approved(ctx, grant, q.Method == activate)
 	if !ok {
 		if q.Method == activate {
 			delete(s.loans, q.Ref)
@@ -242,13 +253,38 @@ func (s *Server) handle(ctx context.Context, q request) (response, bool) {
 	return r, true
 }
 
-func (s *Server) approved(ctx context.Context, g proposal) (Permit, bool) {
+// consume removes the loan before validating or forwarding any command.
+// Only a live, unconsumed activation and its original durable reservation
+// can attest abandonment. Recovery after expiry or restart cannot do so.
+func (s *Server) revoked(ref Ref, withdraw bool) bool {
+	l, exists := s.loans[ref]
+	if withdraw {
+		delete(s.loans, ref)
+		if !exists && s.absent(ref.ID) && !s.reserve(ref.ID) {
+			return false
+		}
+	} else if exists {
+		return false
+	}
+	info, err := s.root.Lstat(ref.ID)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	return !l.active || s.audit(ref, abandon, true)
+}
+
+func (s *Server) approved(ctx context.Context, g proposal, existing bool) (Permit, bool) {
 	a := g.Authorization
 	if !a.Target.valid(s.site.Scope) {
 		return Permit{}, false
 	}
 	p, err := s.source(ctx, a.Target)
 	p.Authorization = p.canonical()
+	// Issue must match the live permit exactly. For activation and use,
+	// pin the already issued expiry before comparing the complete permit.
+	if existing && p.covers(a) {
+		p.Authorization = a.canonical()
+	}
 	now := time.Now()
 	return p, err == nil && ctx.Err() == nil && p.Authorization == a.canonical() && a.valid(s.site, a.Target, now) &&
 		valid(digest, p.PayloadSHA256) && valid(compact, p.NetworkID) && now.Before(g.Until) && !g.Until.After(now.Add(maxLease)) &&
@@ -266,12 +302,15 @@ func (s *Server) consume(ctx context.Context, r response, q Command) (response, 
 	}
 	ctx, cancel := context.WithDeadline(ctx, l.grant.Until)
 	defer cancel()
-	current := func() bool { p, validNow := s.approved(ctx, l.grant); return validNow && p == l.permit }
-	if !current() || !s.claim(q.Target) || !s.audit(r.Ref, "Dispatch", true) || !s.reserve(inflight) {
+	current := func(check context.Context) bool {
+		p, validNow := s.approved(check, l.grant, true)
+		return validNow && p == l.permit
+	}
+	if !current(context.WithValue(ctx, beforeDispatch{}, true)) || !s.claim(q.Target) || !s.audit(r.Ref, "Dispatch", true) || !s.reserve(inflight) {
 		return r, false
 	}
 	ctx = identity.WithGatewayExitAudit(ctx, func() bool { return s.audit(r.Ref, exitReadback, true) })
-	out, err := s.forward(ctx, l.permit, q, current)
+	out, err := s.forward(ctx, l.permit, q, func() bool { return current(ctx) })
 	if errors.Is(err, ErrRevocation) || s.root.Remove(inflight) != nil || s.dir.Sync() != nil {
 		return r, false
 	}
@@ -288,11 +327,11 @@ func (s *Server) consume(ctx context.Context, r response, q Command) (response, 
 // records explicit session invalidation. Neither event proves VM creation.
 func (s *Server) audit(ref Ref, method string, allowed bool) bool {
 	switch method {
-	case issue, activate, execute, revoke, inspect, "Dispatch", exitReadback:
+	case issue, activate, execute, revoke, inspect, "Dispatch", exitReadback, abandon:
 	default:
 		method = "Invalid"
 	}
-	f, err := s.root.OpenFile("events.jsonl", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	f, err := s.root.OpenFile(eventLog, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return false
 	}

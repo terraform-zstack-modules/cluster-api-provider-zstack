@@ -32,6 +32,7 @@ import (
 	gw "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/gateway"
 	nv "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/nodeverify"
 	c "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/contracts"
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/controller"
 	reg "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/registration"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/vm"
 )
@@ -58,15 +59,21 @@ type Receipt struct {
 type Recovery struct {
 	Window
 	Current                         nv.Target
-	ObservedAt                      time.Time
+	ObservedAt, ProbeValidUntil     time.Time
 	ControllerAudit                 string
 	CredentialsRevoked, ProbePassed bool
+	AuditWithdrawn                  bool
 }
 
 func (op operation) permit(ctx context.Context, w Window, write bool) bool {
 	p, err := op.Resolve(ctx, w.Machine)
+	return err == nil && p.canonical() == w.canonical() && p.allows(ctx, write)
+}
+
+func (p Permit) allows(ctx context.Context, write bool) bool {
 	now := time.Now()
-	return err == nil && ctx.Err() == nil && p.canonical() == w.canonical() && p.OriginalVerified && p.SessionsClosed &&
+	w := p.Window
+	return ctx.Err() == nil && p.OriginalVerified && p.SessionsClosed &&
 		now.Before(p.ValidUntil) && (!write || p.AllowStopStart && p.LoadProtected && !now.Before(w.Opens) && now.Before(w.Closes))
 }
 
@@ -105,14 +112,33 @@ func (r Reconciler) files(ctx context.Context, t nv.Target, previous string) (re
 			return reg.CleanupFiles{}, ErrEvidence
 		}
 	}
-	policy, err := p.Resolve(ctx, t)
-	if err != nil || previous != "" && policy.PreviousBootID != previous || !p.Check(t)(ctx, pair) {
+	// Pin the previous boot on the very policy used to verify this pair.
+	// Each subsequent Check still resolves its own live authorization.
+	if resolve := p.Resolve; previous != "" && resolve != nil {
+		p.Resolve = func(ctx context.Context, target nv.Target) (cleanup.Policy, error) {
+			policy, err := resolve(ctx, target)
+			if err != nil || policy.PreviousBootID != previous {
+				return cleanup.Policy{}, ErrEvidence
+			}
+			return policy, nil
+		}
+	}
+	if !p.Check(t)(ctx, pair) {
 		return reg.CleanupFiles{}, ErrEvidence
 	}
 	return pair, nil
 }
 
 func validPair(t nv.Target, p reg.CleanupFiles, after bool) bool {
+	return matchesPair(t, p, after, wire.Absent)
+}
+
+func waitingRemoval(t nv.Target, p reg.CleanupFiles) bool {
+	return p.Grant.FullRead && p.Grant.AllowRemove && time.Now().Before(p.Grant.ValidUntil) &&
+		matchesPair(t, p, false, wire.Present)
+}
+
+func matchesPair(t nv.Target, p reg.CleanupFiles, after bool, platform string) bool {
 	a, g := p.Grant, p.Guest
 	want := wire.Present
 	if after {
@@ -120,28 +146,34 @@ func validPair(t nv.Target, p reg.CleanupFiles, after bool) bool {
 	}
 	return !a.Cancel && a.MaintenanceApproved && a.Ref.Method == "StopStart" && a.Ref.Delivery == t.Subject.Delivery &&
 		a.NodeUID == t.Subject.NodeUID && a.Assurance.BootID == t.Subject.BootID && g.Protected && g.Ref == a.Ref && g.Assurance == a.Assurance &&
-		g.NodeUID == a.NodeUID && g.Outcome == wire.Consumed && g.PlatformChannel == wire.Absent && g.OriginalChannel == want &&
-		compact.MatchString(g.AuditID) && g.StopStartVerified == after && (!after || g.CredentialsInvalid) && time.Now().Before(g.ValidUntil)
+		g.NodeUID == a.NodeUID && g.Outcome == wire.Consumed && g.PlatformChannel == platform && g.OriginalChannel == want &&
+		compact.MatchString(g.AuditID) && g.StopStartVerified == after && (!after || g.CredentialsInvalid) && !g.ObservedAt.After(time.Now()) && time.Now().Before(g.ValidUntil)
 }
 
-func (r Reconciler) signed(ctx context.Context, t nv.Target) bool {
+func (r Reconciler) signed(ctx context.Context, t nv.Target, audit string) bool {
 	var z infra.ZStackMachine
 	if r.API.Get(ctx, t.Infrastructure, &z) != nil || z.UID != t.Subject.MachineInfrastructureUID || z.DeletionTimestamp != nil ||
 		z.Annotations[infra.NodeUIDAnnotation] != string(t.Subject.NodeUID) {
 		return false
 	}
 	cond := meta.FindStatusCondition(z.Status.Conditions, "BootstrapCleanupComplete")
-	return cond != nil && cond.ObservedGeneration == z.Generation && cond.Status == metav1.ConditionTrue && cond.Reason == vm.CleanupConfirmed
+	digest := controller.CleanupReceipt(z.UID, t.Subject.NodeUID, audit)
+	return digest != "" && cond != nil && cond.Message == digest && cond.ObservedGeneration == z.Generation && cond.Status == metav1.ConditionTrue && cond.Reason == vm.CleanupConfirmed
+}
+
+// MatchesRecovery requires the same node and delivery on a new boot.
+// Once recorded, the new boot is pinned across delayed controller reports.
+func (j Record) MatchesRecovery(t nv.Target) bool {
+	boot := t.Subject.BootID
+	t.Subject.BootID = j.Original.Subject.BootID
+	return (j.Phase == Checking || j.Phase == Complete) && t == j.Original && wire.ValidBoot(boot) && boot != t.Subject.BootID && (j.NewBootID == "" || j.NewBootID == boot)
 }
 
 func (op operation) recovered(ctx context.Context, j Record) (Recovery, error) {
 	since := time.Now()
 	live, err := op.Recovery(ctx, j)
-	t := live.Current
-	boot := t.Subject.BootID
-	t.Subject.BootID = j.Original.Subject.BootID
 	if err != nil || live.canonical() != j.Window || live.ObservedAt.Before(since) || live.ObservedAt.After(time.Now()) ||
-		t != j.Original || !wire.ValidBoot(boot) || boot == t.Subject.BootID || !live.CredentialsRevoked {
+		!j.MatchesRecovery(live.Current) || !live.CredentialsRevoked {
 		return Recovery{}, ErrEvidence
 	}
 	return live, nil

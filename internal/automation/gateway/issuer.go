@@ -45,10 +45,11 @@ const (
 // Service comes exclusively from administrator-controlled site configuration.
 // Credential belongs to the issuer control plane, not a platform principal.
 type Service struct {
-	URL        string
-	Roots      *x509.CertPool
-	ServerSPKI [sha256.Size]byte
-	Credential tls.Certificate
+	URL          string
+	Roots        *x509.CertPool
+	ServerSPKI   [sha256.Size]byte
+	Credential   tls.Certificate
+	Coordination *Coordination `json:"-"`
 }
 
 func (Service) String() string               { return redacted }
@@ -96,7 +97,13 @@ func connect(s Service) (*issuer, error) {
 }
 
 func (i *issuer) transport(parent context.Context) *http.Transport {
-	tr := &http.Transport{DisableCompression: true, DisableKeepAlives: true, MaxResponseHeaderBytes: 8192, ResponseHeaderTimeout: 3 * time.Second}
+	// All methods queue behind the same serialized dispatch. Share its
+	// header wait, never the loan itself: the request retains the earlier
+	// caller, authorization or recovery deadline. Dial still has its own cap.
+	tr := &http.Transport{
+		DisableCompression: true, DisableKeepAlives: true, MaxResponseHeaderBytes: 8192,
+		ResponseHeaderTimeout: 15 * time.Second,
+	}
 	tr.DialTLSContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 		bounded, cancel := context.WithCancel(ctx)
 		stop := context.AfterFunc(parent, cancel)
@@ -142,13 +149,14 @@ func (i *issuer) call(ctx context.Context, ref Ref, method string, p *proposal) 
 	if err != nil || len(raw) > 16384 {
 		return ErrDenied
 	}
-	answer, err := i.post(ctx, raw, false)
+	answer, err := i.post(ctx, raw)
 	if err != nil || !answer.matches(msg) {
 		return ErrDenied
 	}
 	return nil
 }
-func (i *issuer) post(ctx context.Context, raw []byte, dispatch bool) (response, error) {
+
+func (i *issuer) post(ctx context.Context, raw []byte) (response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, i.service.URL, bytes.NewReader(raw))
 	if err != nil {
 		return response{}, ErrDenied
@@ -157,10 +165,6 @@ func (i *issuer) post(ctx context.Context, raw []byte, dispatch bool) (response,
 	req.Header.Set("Cache-Control", "no-store")
 	req.Close = true
 	tr := i.transport(ctx)
-	if dispatch {
-		// Include the bounded async observation and verified session exit.
-		tr.ResponseHeaderTimeout = 15 * time.Second
-	}
 	defer tr.CloseIdleConnections()
 	result, err := tr.RoundTrip(req)
 	if err != nil {
