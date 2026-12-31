@@ -49,7 +49,7 @@ func newEndpointFixture(t *testing.T) *endpointFixture {
 	f.profile.APIs[c.CatalogUse] = append(f.profile.APIs[c.CatalogUse], rangeQueryAPI)
 	f.account.policy.Policies = append(f.account.policy.Policies, ".header.network.l3.APIQueryIpRangeMsg")
 	f.network = strings.ReplaceAll(f.network, `"provider"`, `"`+otherID+`"`)
-	f.network = strings.Replace(f.network, `"networkServices"`, `"type":"L3BasicNetwork","category":"Private","ipVersion":4,"system":false,"enableIPAM":true,"ipRanges":[`+poolJSON+`],"networkServices"`, 1)
+	f.network = strings.Replace(f.network, `"networkServices"`, `"type":"L3BasicNetwork","category":"Private","ipVersion":4,"enableIPAM":true,"ipRanges":[`+poolJSON+`],"networkServices"`, 1)
 	e := &endpointFixture{fixture: f, key: network.Key{Scope: f.profile.Scope, ClusterUID: "cluster", NetworkID: networkID},
 		pool: poolJSON, accountOwner: accountID, nicState: "enable", oldState: memberRunning, newState: memberRunning}
 	f.extra = func(w http.ResponseWriter, r *http.Request) {
@@ -111,8 +111,9 @@ func TestZSvirtEndpointInventory(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newEndpointFixture(t)
-			f.network = strings.Replace(f.network, tc.from, tc.to, 1)
 			f.run(t, func(ctx context.Context, s c.Compute) {
+				// Exercise the fresh inventory read after initial session preflight.
+				f.network = strings.Replace(f.network, tc.from, tc.to, 1)
 				inv := s.(frontend.Inventory)
 				n, r := inv.Network(ctx, f.key)
 				if r != tc.want {

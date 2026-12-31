@@ -19,6 +19,7 @@ package workload
 import (
 	"context"
 	"errors"
+	"net/http"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -67,24 +68,7 @@ func (r Reader) Readiness(ctx context.Context, owner *clusterv1.Cluster, infra *
 		if err != nil {
 			return err
 		}
-		snap.Calico, err = api.calico(ctx)
-		if err != nil {
-			return err
-		}
-		snap.Controllers, err = api.deployment(ctx, controllers)
-		if err != nil {
-			return err
-		}
-		snap.DNS, err = api.deployment(ctx, dnsName)
-		if err != nil || !snap.DNS.Installed {
-			return err
-		}
-		if snap.DNS.Ready {
-			snap.DNSPublished, err = api.published(ctx)
-		} else {
-			snap.DNS.ImageBlocked, err = api.imageBlocked(ctx)
-		}
-		return err
+		return api.network(ctx, &snap)
 	})
 	if err != nil {
 		return Snapshot{}, ErrUnavailable
@@ -92,6 +76,41 @@ func (r Reader) Readiness(ctx context.Context, owner *clusterv1.Cluster, infra *
 	snap.ObservedAt = time.Now().UTC()
 	snap.ClusterUID = owner.UID
 	return snap, nil
+}
+
+// ReadNetwork reads only networking rollouts and DNS publication using a
+// trusted, already authenticated workload connection. It does not require
+// nodes to be Ready and does not establish overall cluster readiness.
+func ReadNetwork(ctx context.Context, client *http.Client, origin string) (Snapshot, error) {
+	var snap Snapshot
+	api := workloadAPI{origin: origin, client: client}
+	if client == nil || api.network(ctx, &snap) != nil || ctx.Err() != nil {
+		return Snapshot{}, ErrUnavailable
+	}
+	snap.ObservedAt = time.Now().UTC()
+	return snap, nil
+}
+
+func (api *workloadAPI) network(ctx context.Context, snap *Snapshot) error {
+	var err error
+	snap.Calico, err = api.calico(ctx)
+	if err != nil {
+		return err
+	}
+	snap.Controllers, err = api.deployment(ctx, controllers)
+	if err != nil {
+		return err
+	}
+	snap.DNS, err = api.deployment(ctx, dnsName)
+	if err != nil || !snap.DNS.Installed {
+		return err
+	}
+	if snap.DNS.Ready {
+		snap.DNSPublished, err = api.published(ctx)
+	} else {
+		snap.DNS.ImageBlocked, err = api.imageBlocked(ctx)
+	}
+	return err
 }
 
 func validComponent(meta metav1.ObjectMeta, name string) bool {

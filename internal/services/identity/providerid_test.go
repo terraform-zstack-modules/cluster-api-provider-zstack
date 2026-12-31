@@ -133,3 +133,36 @@ func TestReplacementDoesNotAdoptPreviousNode(t *testing.T) {
 	g.Expect(uid).To(Equal(current.UID))
 	g.Expect(reason).To(Equal(VerifiedNode))
 }
+
+func TestVerifySelectedWorkerOnly(t *testing.T) {
+	e, n := linkedNode(primaryUUID)
+	e.PinnedUID = n.UID
+	m := e.Machine
+	now := metav1.Now()
+	m.DeletionTimestamp = &now
+	m.Annotations = map[string]string{RetirementHook: string(m.UID)}
+	m.Finalizers = []string{clusterv1.MachineFinalizer}
+	nodes := []corev1.Node{n}
+	if uid, result := e.VerifyRetiringWorker(nodes); uid != n.UID || result != VerifiedNode {
+		t.Fatal("original retiring Worker denied")
+	}
+	if _, result := e.Verify(nodes); result == VerifiedNode {
+		t.Fatal("ordinary verification accepted deletion")
+	}
+	for _, change := range []func(*NodeEvidence){
+		func(v *NodeEvidence) { v.PinnedUID = "" },
+		func(v *NodeEvidence) { v.Machine.DeletionTimestamp = nil },
+		func(v *NodeEvidence) { v.Machine.Finalizers = nil },
+		func(v *NodeEvidence) { v.Machine.Labels = map[string]string{clusterv1.MachineControlPlaneLabel: ""} },
+		func(v *NodeEvidence) { v.Machine.Annotations[RetirementHook] = "wrong-machine-uid" },
+		func(v *NodeEvidence) { v.Machine.Annotations[clusterv1.PausedAnnotation] = "" },
+		func(v *NodeEvidence) { v.Machine.Annotations[clusterv1.ManagedByAnnotation] = "external" },
+	} {
+		bad := e
+		bad.Machine = e.Machine.DeepCopy()
+		change(&bad)
+		if _, result := bad.VerifyRetiringWorker(nodes); result == VerifiedNode {
+			t.Fatal("foreign or inactive hook")
+		}
+	}
+}

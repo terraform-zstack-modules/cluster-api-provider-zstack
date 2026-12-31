@@ -33,6 +33,7 @@ import (
 	kcpv1 "sigs.k8s.io/cluster-api/api/controlplane/kubeadm/v1beta2"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
@@ -40,7 +41,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	infrastructurev1alpha1 "github.com/terraform-zstack-modules/cluster-api-provider-zstack/api/v1alpha1"
+	automation "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/orchestrator/runtime"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/controller"
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/controller/request"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/registration"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/cluster"
 	infradmission "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/webhook"
@@ -202,10 +205,25 @@ func main() {
 
 	store := registration.Store{Path: registrationPath, CleanupDir: cleanupDir,
 		Reader: mgr.GetAPIReader(), FirstCreate: controller.FirstCreate}
-	sessions, err := store.Sessions()
+	api, err := client.New(mgr.GetConfig(), client.Options{Scheme: scheme})
+	if err != nil {
+		setupLog.Error(err, "Cannot initialize direct management reader")
+		os.Exit(1)
+	}
+	control, err := automation.Open(api, store, os.Getenv("POD_NAMESPACE"), os.Getenv("CAPZ_AUTOMATION_DIR"))
 	if err != nil {
 		setupLog.Error(err, "Cannot initialize platform session pool")
 		os.Exit(1)
+	}
+	store = control.Store
+	sessions := control.Sessions
+	if control.Flow != nil {
+		requests := &request.Reconciler{API: api, Flow: control.Flow,
+			Namespace: control.Entry.Namespace, Owner: control.Entry.Owner}
+		if err := requests.SetupWithManager(mgr); err != nil {
+			setupLog.Error(err, "Cannot register cluster request controller")
+			os.Exit(1)
+		}
 	}
 	if err := (&controller.ZStackClusterReconciler{
 		APIReader: mgr.GetAPIReader(),
@@ -222,8 +240,10 @@ func main() {
 		Nodes:               nodes.Nodes,
 		APIReader:           mgr.GetAPIReader(),
 		Authorize:           store.Authorize,
-		CheckMachine:        store.CheckManagerMachine,
+		CheckMachine:        control.CheckMachine,
 		CleanupFor:          store.CleanupFor(sessions),
+		ConfirmHandoff:      control.Handoff,
+		RecheckHandoff:      control.Recheck,
 		AuthorizeCreate:     store.AuthorizeCreate,
 		AuthorizeRetirement: store.AuthorizeRetirement,
 		Sessions:            sessions,
@@ -238,6 +258,12 @@ func main() {
 		mgr.GetWebhookServer(), os.Getenv("POD_NAMESPACE"), os.Getenv("POD_SERVICE_ACCOUNT"),
 	); err != nil {
 		setupLog.Error(err, "Failed to register admission")
+		os.Exit(1)
+	}
+	if err := infradmission.RegisterRequests(
+		mgr.GetWebhookServer(), os.Getenv("POD_NAMESPACE"), os.Getenv("POD_SERVICE_ACCOUNT"), mgr.GetAPIReader(),
+	); err != nil {
+		setupLog.Error(err, "Failed to register cluster request admission")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder

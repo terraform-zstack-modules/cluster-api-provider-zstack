@@ -1,4 +1,55 @@
-# ZStack 集群使用手册 · v0.2.0 候选版
+# ZStack 集群使用手册
+
+## v0.3 自动申请
+
+**验证中。** 以下流程用于已启用自动交付的测试站点。发布前以[支持矩阵](compatibility.md)为准。使用旧管理盘的集群继续执行下方 v0.2 流程。
+
+### 管理员首次配置
+
+1. 核对同一批准索引下的管理盘、节点盘、模板和两端导入记录。为租户准备独立凭据、项目或账号、网络、地址池和 TCP 6443 入口。Cloud 与 ZSvirt 分开登记。ZSvirt 选择业务端口组。在两个平台上分别用新节点验证 DHCP 下发的 DNS 地址能从业务网访问。离线环境可使用站点内网 DNS。平台 HTTP 需要显式许可，业务 API 仍需校验证书。
+2. 按[站点准备流程](operations/unattended.md)与[角色清单](../config/automation/README.md)建立受限授权、维护窗口和审计，分别配置提交、扩缩、签发与访问身份。申请人只获得[申请角色](../config/rbac/request_submitter_role.yaml)。每位申请人的管理 API 身份必须有稳定的用户 UID。签发短期客户端证书后，用相应上下文执行 `kubectl auth whoami -o json`，逐项核对 `status.userInfo.username` 和 `status.userInfo.uid`。用户名或 UID 缺失、与批准记录不符时，停止登记。启用前验证网关、业务私网和访问服务可达，核对账号轮转和撤销结果。
+3. 将管理集群上下文、租户命名空间、身份和策略名称及受控访问入口发给申请人。先用两名租户验证隔离，缺许可和证据时应禁止交付。单控制面停启期间业务 API 会中断，请事先约定维护时间。
+
+### 提交和查看申请
+
+使用管理员提供的管理集群上下文。示例采用 [Cloud 申请](../config/samples/request-cloud.yaml)。使用 [ZSvirt 申请](../config/samples/request-zsvirt.yaml)时同时换成对应的文件名和申请名。将样例另存到当前目录，按站点修改命名空间、身份与策略引用，保留一个控制平面、两个工作节点。下例使用 `request-cloud.yaml`、`team-a` 和 `demo-cloud`，ZSvirt 样例的文件名是 `request-zsvirt.yaml`，申请名是 `demo-zsvirt`。
+
+```sh
+kubectl config current-context
+kubectl auth whoami -o json
+ns=team-a
+name=demo-cloud
+kind=zstackclusterrequests.infrastructure.cluster.x-k8s.io
+kubectl -n "$ns" create -f request-cloud.yaml
+kubectl -n "$ns" get "$kind" "$name" -o yaml
+```
+
+保存首次返回的 `metadata.uid`。若创建响应丢失，先查询同名对象并与管理员核对申请主体、UID 和规格，避免重复提交。后续查询发现同名申请的 UID 改变时停止操作。每次变更后，先确认 `status.observedGeneration` 等于 `metadata.generation`。等待 `Ready / Delivered`。遇到 `CleanupPending` 时仍在核验引导材料清理，`DrainBlocked` 时检查工作负载中断预算。遇到 `Blocked` 时提交申请 UID 和 reason 给管理员，保留原对象。
+
+### 访问、扩缩和删除
+
+通过站点受控访问服务，用原申请人身份、命名空间、申请名和 `status.clusterUID` 获取业务 kubeconfig。保存在仅本人可读的临时文件中，将路径赋给 WORKLOAD。以下第一条命令在业务集群执行，其余使用管理集群。每次修改后重新查看申请，等待最新结果再执行下一步。
+
+```sh
+kubectl --kubeconfig="${WORKLOAD:?请先设置业务 kubeconfig 路径}" get nodes
+kubectl -n "$ns" patch "$kind" "$name" --type=merge -p '{"spec":{"workerReplicas":3}}'
+kubectl -n "$ns" get "$kind" "$name" -o yaml
+```
+
+初始应看到三个就绪节点，扩容完成后应有四个。以下缩容会降低冗余。仅在确认负载可迁移后执行，完成后预期 `Degraded / SingleWorker`。
+
+```sh
+kubectl -n "$ns" patch "$kind" "$name" --type=merge -p '{"spec":{"workerReplicas":1}}'
+kubectl -n "$ns" get "$kind" "$name" -o yaml
+```
+
+取消在途申请或回收整套集群前先备份业务数据并核对 UID。执行 `kubectl -n "$ns" delete "$kind" "$name" --wait=false` 后查询原申请直至 NotFound。删除停滞时保留终结器，由管理员核查资源和授权。清除本地临时访问文件。
+
+**删除后容量何时恢复？** 在 Delay 策略下，管理员按原创建记录确认 VM 为 `Destroyed`、专属根盘为 `Deleted`，并核对入口、地址和授权已按归属处理。用户数据盘和共享资源应保持原状。进入回收站的根盘仍可能占用主存储容量。再次申请前请查看平台当前可分配容量，不能仅凭申请已消失就认定空间已经释放。 CAPZ 不会自动永久清除回收站。经单独授权的测试环境可以在每轮证据封存后，由管理员按[测试清理流程](../test/release/unattended-matrix/README.md)释放容量。
+
+回退前停止接收新申请，等待原管理器完成维护和回收，核对平台库存、入口、授权和未结操作，再恢复独立核准的旧管理盘与匹配的 Provider 包。旧版无法接管未完成的自动申请。
+
+## v0.2.0 候选版
 
 本文以名为 `demo` 的集群为例，创建 **1 个控制平面、2 个工作节点**，验证业务网络，再演示扩到 3 个工作节点、缩到 1 个和整集群回收。
 
@@ -273,6 +324,7 @@ jq -e 'select(.Phase=="Converged" and .Workers.Desired==2) |
 | `WaitingForBootstrap` 或 `BootstrapFailed` | KubeadmConfig、引导 Secret 的 UID 和版本、投递与加入时效 | 原节点正确加入，或隔离旧机并撤销票据后完成替换 |
 | `IdentityConflict` | VM UUID、Machine 和 Node UID、providerID、NodeRef | 一一匹配前不认领、不销毁 |
 | `CleanupUnverified` | 授权、Guest 观测时效、卷投射和平台标签 | 同一次投递的双侧实测均不可读，控制器明确确认 |
+| `NetworkPending` 持续不变 | 管理员核对 Calico、CoreDNS 副本和 kube-dns 就绪端点。若 CoreDNS 反复退出并报告无有效上游，检查节点实际收到的 DNS 地址和转发配置 | 用新租约验证站点域名解析，确认 CoreDNS 和端点就绪，再复核业务探针 |
 | `ProbeMissing` 或 `BusinessReady=false` | 最新探针、CNI、CoreDNS、调度、成员变化和探针回收 | 最新报告满足探针条件，复测并重新查询 |
 | `ResizeConflict` | 池 UID、资源版本或并发变更 | 读回最新池，重新评估并生成新请求 |
 

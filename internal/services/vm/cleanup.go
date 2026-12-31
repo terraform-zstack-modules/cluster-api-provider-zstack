@@ -18,6 +18,7 @@ package vm
 
 import (
 	"context"
+	"errors"
 
 	"k8s.io/apimachinery/pkg/types"
 
@@ -73,6 +74,7 @@ type CleanupEvidence struct {
 	NodeUID                                       types.UID
 	DeliveryStopped, Isolated, CredentialsInvalid bool
 	Platform, Guest                               CopyState
+	AwaitingStopStart                             bool
 }
 
 // CleanupChannel rechecks ownership at the point of each idempotent write.
@@ -94,6 +96,10 @@ const (
 	CleanupFailed         = "BootstrapRemovalFailed"
 	CleanupConfirmed      = "BootstrapRemovalConfirmed"
 )
+
+// ErrRemovalNotAttempted is reserved for adapters that can prove this call
+// stopped before the removal write. It cannot authorize another dispatch.
+var ErrRemovalNotAttempted = errors.New("bootstrap removal not attempted")
 
 // BootstrapCleanup never uses a previous condition as a write permit. Check
 // refreshes the live management fence after potentially slow channel reads.
@@ -144,10 +150,19 @@ func (s BootstrapCleanup) apply(ctx context.Context, e CleanupEvidence, node typ
 		}
 		return CleanupConfirmed
 	}
+	// A guest can retain the original data until an approved StopStart.
+	// Revoke only removes the platform tag. Never target an absent tag
+	// or report completion until a fresh read proves both channels absent.
+	if !abandoned && e.AwaitingStopStart && e.Platform == CopyUnreadable && e.Guest == CopyReadable {
+		return CleanupPending
+	}
 	if e.Platform != CopyReadable && e.Guest != CopyReadable {
 		return CleanupUnverified
 	}
-	if s.Channel.Revoke(ctx, d) != nil {
+	if err := s.Channel.Revoke(ctx, d); err != nil {
+		if !abandoned && err == ErrRemovalNotAttempted {
+			return CleanupUnverified
+		}
 		return CleanupFailed
 	}
 	return CleanupPending

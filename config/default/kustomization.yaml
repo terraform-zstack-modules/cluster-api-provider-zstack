@@ -46,7 +46,7 @@ patches:
 
 - path: manager_webhook_patch.yaml
 - target:
-    kind: ValidatingWebhookConfiguration
+    kind: (Mutating|Validating)WebhookConfiguration
   patch: |-
     - op: add
       path: /metadata/annotations
@@ -88,7 +88,7 @@ replacements:
     fieldPath: metadata.namespace
   targets:
   - select:
-      kind: ValidatingWebhookConfiguration
+      kind: (Mutating|Validating)WebhookConfiguration
     fieldPaths:
     - metadata.annotations.[cert-manager.io/inject-ca-from]
     options:
@@ -100,7 +100,7 @@ replacements:
     fieldPath: metadata.name
   targets:
   - select:
-      kind: ValidatingWebhookConfiguration
+      kind: (Mutating|Validating)WebhookConfiguration
     fieldPaths:
     - metadata.annotations.[cert-manager.io/inject-ca-from]
     options:

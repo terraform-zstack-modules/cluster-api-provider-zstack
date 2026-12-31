@@ -7,6 +7,7 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - namespaces
   - secrets
   verbs:
   - get
@@ -34,6 +35,24 @@ rules:
 - apiGroups:
   - infrastructure.cluster.x-k8s.io
   resources:
+  - zstackclusteridentities
+  - zstackresourcepolicies
+  verbs:
+  - get
+- apiGroups:
+  - infrastructure.cluster.x-k8s.io
+  resources:
+  - zstackclusteridentities/status
+  - zstackclusterrequests/status
+  - zstackclusters/status
+  - zstackmachines/status
+  - zstackresourcepolicies/status
+  verbs:
+  - patch
+- apiGroups:
+  - infrastructure.cluster.x-k8s.io
+  resources:
+  - zstackclusterrequests
   - zstackclusters
   - zstackmachines
   verbs:
@@ -44,14 +63,8 @@ rules:
 - apiGroups:
   - infrastructure.cluster.x-k8s.io
   resources:
+  - zstackclusterrequests/finalizers
   - zstackclusters/finalizers
   - zstackmachines/finalizers
   verbs:
   - update
-- apiGroups:
-  - infrastructure.cluster.x-k8s.io
-  resources:
-  - zstackclusters/status
-  - zstackmachines/status
-  verbs:
-  - patch

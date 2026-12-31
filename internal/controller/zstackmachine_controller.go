@@ -55,6 +55,8 @@ type ZStackMachineReconciler struct {
 	Sessions            *identity.Pool
 	Cleanup             vm.CleanupChannel
 	CleanupFor          func(context.Context) vm.CleanupChannel
+	ConfirmHandoff      HandoffVerifier
+	RecheckHandoff      HandoffRecheck
 	Resolve             network.Resolve
 	Nodes               func(context.Context, *clusterv1.Cluster, *infrav1.ZStackCluster) ([]corev1.Node, error)
 }

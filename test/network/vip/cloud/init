@@ -1,0 +1,40 @@
+#!/bin/sh
+export PATH=/bin OPENSSL_CONF=/dev/null
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+read name address < /node
+hostname "$name"
+ip link set lo up
+ip link set eth0 up
+cat >/lease <<'HOOK'
+#!/bin/sh
+if [ "$1" = bound ]; then echo "$ip" >/assigned; fi
+HOOK
+chmod +x /lease
+udhcpc -n -q -B -i eth0 -s /lease -r 192.0.2.100
+if [ "$(cat /assigned)" != "192.0.2.$address" ]; then
+    echo "unexpected DHCP assignment"
+    poweroff -f
+    exit 1
+fi
+ip addr add "$(cat /assigned)/24" dev eth0
+echo "DHCP_$name=ok"
+openssl s_server -quiet -accept 6443 -www -cert /tls/node.pem -key /tls/node.key \
+  -Verify 1 -verify_return_error -CAfile /tls/ca.pem >/tmp/tls.log 2>&1 &
+export vip_nodename="$name"
+sh /manager &
+pid=$!
+while true; do
+    if read -t 1 request && [ "$request" = exit ]; then
+        kill -TERM "$pid"
+        wait "$pid"
+        echo "EXIT=$?"
+    fi
+    if ip addr show eth0 | grep -Fq '192.0.2.100/32'; then
+        echo "VIP_$name=1"
+    else
+        echo "VIP_$name=0"
+    fi
+done

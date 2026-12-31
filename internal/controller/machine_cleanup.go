@@ -18,6 +18,9 @@ package controller
 
 import (
 	"context"
+	"regexp"
+	"strings"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -26,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	infrav1 "github.com/terraform-zstack-modules/cluster-api-provider-zstack/api/v1alpha1"
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/registration"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/identity"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/services/vm"
 )
@@ -63,7 +67,16 @@ func (r *ZStackMachineReconciler) observeCleanup(ctx context.Context, j *machine
 		return result, nil
 	}
 	service := vm.BootstrapCleanup{Channel: r.cleanupFor(ctx), Check: check}
-	reason := service.Reconcile(ctx, record, node, false)
+	reason, deferred := registration.RunCleanup(ctx, obj.UID, node, record, func(owned context.Context) string {
+		return service.Reconcile(owned, record, node, false)
+	})
+	if deferred != "" && matchingReceipt(obj, node, deferred) {
+		result.RequeueAfter = clusterRetry
+		return result, nil
+	}
+	if reason == vm.CleanupConfirmed {
+		reason = receiptReason(obj, cleanupDigest(ctx))
+	}
 	if reason != vm.CleanupConfirmed && service.Channel != nil {
 		result.RequeueAfter = clusterRetry
 	}
@@ -88,6 +101,54 @@ func (r *ZStackMachineReconciler) cancelDelivery(ctx context.Context, obj *infra
 	return reason == vm.CleanupConfirmed && before == obj.ResourceVersion && check(ctx), err
 }
 
+const withdrawnPrefix = "Withdrawn "
+
+var receiptPattern = regexp.MustCompile(`^Receipt sha256:[0-9a-f]{64}$`)
+
+// Only a digest emitted by this controller may be copied into a tombstone.
+// The tombstone can require a new challenge, never grant permission.
+func priorReceipt(obj *infrav1.ZStackMachine) (string, bool) {
+	c := meta.FindStatusCondition(obj.Status.Conditions, BootstrapCleanupComplete)
+	if c == nil {
+		return "", false
+	}
+	if c.Status == metav1.ConditionTrue && c.Reason == vm.CleanupConfirmed && receiptPattern.MatchString(c.Message) {
+		return c.Message, true
+	}
+	if msg, ok := strings.CutPrefix(c.Message, withdrawnPrefix); ok && c.Status == metav1.ConditionUnknown &&
+		(c.Reason == vm.CleanupUnverified || c.Reason == vm.CleanupUnavailable) && receiptPattern.MatchString(msg) {
+		return msg, false
+	}
+	return "", false
+}
+
+// CleanupReceiptWithdrawn identifies an invalidated observation for this
+// machine and node even after the controller restarts.
+func CleanupReceiptWithdrawn(obj *infrav1.ZStackMachine, node types.UID, audit string) bool {
+	prior, live := priorReceipt(obj)
+	return !live && prior != "" && prior == CleanupReceipt(obj.UID, node, audit)
+}
+
+func receiptReason(obj *infrav1.ZStackMachine, next string) string {
+	prior, live := priorReceipt(obj)
+	if prior == "" {
+		return vm.CleanupConfirmed
+	}
+	// Never replace a live signature without a separate withdrawal.
+	if !receiptPattern.MatchString(next) || live != (prior == next) {
+		return vm.CleanupUnverified
+	}
+	// Kubernetes serializes transition times at whole-second resolution.
+	// A new positive transition must be strictly later than the withdrawal.
+	if !live {
+		c := meta.FindStatusCondition(obj.Status.Conditions, BootstrapCleanupComplete)
+		if !time.Now().Truncate(time.Second).After(c.LastTransitionTime.Time) {
+			return vm.CleanupUnverified
+		}
+	}
+	return vm.CleanupConfirmed
+}
+
 func cleanupCondition(obj *infrav1.ZStackMachine, reason string) metav1.Condition {
 	cond := metav1.Condition{Type: BootstrapCleanupComplete, ObservedGeneration: obj.Generation, Status: metav1.ConditionFalse, Reason: reason}
 	switch reason {
@@ -96,6 +157,9 @@ func cleanupCondition(obj *infrav1.ZStackMachine, reason string) metav1.Conditio
 	case vm.CleanupUnavailable, vm.CleanupUnverified:
 		cond.Status = metav1.ConditionUnknown
 		cond.Message = "Verify the original instance binding and both bootstrap channels."
+		if prior, _ := priorReceipt(obj); prior != "" {
+			cond.Message = withdrawnPrefix + prior
+		}
 	case vm.CleanupFailed, vm.IsolationFailed:
 		cond.Message = "Check isolation and removal permissions on the original instance. Do not resend bootstrap data."
 	}
@@ -104,9 +168,20 @@ func cleanupCondition(obj *infrav1.ZStackMachine, reason string) metav1.Conditio
 
 func (r *ZStackMachineReconciler) cleanupStatus(ctx context.Context, obj *infrav1.ZStackMachine, reason string) error {
 	cond := cleanupCondition(obj, reason)
+	if reason == vm.CleanupConfirmed {
+		cond.Message = cleanupDigest(ctx)
+	}
 	before := obj.DeepCopy()
 	if !meta.SetStatusCondition(&obj.Status.Conditions, cond) {
 		return nil
 	}
 	return r.Status().Patch(ctx, obj, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+}
+
+// Contention creates no receipt. Preserve the previous observation only
+// for the exact same node, machine, generation and still-mounted audit.
+func matchingReceipt(obj *infrav1.ZStackMachine, node types.UID, audit string) bool {
+	digest := CleanupReceipt(obj.UID, node, audit)
+	cond := meta.FindStatusCondition(obj.Status.Conditions, BootstrapCleanupComplete)
+	return digest != "" && cond != nil && cond.ObservedGeneration == obj.Generation && cond.Status == metav1.ConditionTrue && cond.Reason == vm.CleanupConfirmed && cond.Message == digest
 }

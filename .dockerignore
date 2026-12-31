@@ -13,5 +13,10 @@
 !go.mod
 !go.sum
 
+# CNI assets embedded by the manager at compile time.
+!templates/addons/cni/calico.yaml
+!templates/addons/cni/installer-rbac.yaml
+!templates/addons/cni/lock.json
+
 # Keep local planning outside the build context, including Go excerpts.
 bmad-output/

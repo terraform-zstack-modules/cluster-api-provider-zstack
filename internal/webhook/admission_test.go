@@ -68,6 +68,9 @@ func TestAdmission(t *testing.T) {
 	})
 	g.Expect(Register(server, "", accountName)).To(HaveOccurred())
 	g.Expect(Register(server, managerNS, accountName)).To(Succeed())
+	admin, err := client.New(cfg, client.Options{Scheme: s})
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(RegisterRequests(server, managerNS, accountName, admin)).To(Succeed())
 	done := make(chan error, 1)
 	run, cancel := context.WithCancel(ctx)
 	go func() { done <- server.Start(run) }()
@@ -83,7 +86,6 @@ func TestAdmission(t *testing.T) {
 		g.Expect(clientErr).NotTo(HaveOccurred())
 		return c
 	}
-	admin := as("")
 	writer := "system:serviceaccount:" + managerNS + ":" + accountName
 	other := "system:serviceaccount:" + tenant + ":" + accountName
 	const operator = "operator-a"
@@ -93,7 +95,7 @@ func TestAdmission(t *testing.T) {
 	role := &rbacv1.Role{ObjectMeta: meta("writers"), Rules: []rbacv1.PolicyRule{{
 		APIGroups: []string{infrav1.GroupVersion.Group},
 		Resources: []string{"zstackclusters", "zstackmachines", "zstackmachinetemplates", "zstackmachines/status"},
-		Verbs:     []string{"get", "create", "update", "patch", "delete"},
+		Verbs:     []string{"get", "create", updateVerb, "patch", deleteVerb},
 	}}}
 	g.Expect(admin.Create(ctx, role)).To(Succeed())
 	binding := &rbacv1.RoleBinding{ObjectMeta: meta(role.Name),
@@ -116,6 +118,7 @@ func TestAdmission(t *testing.T) {
 	t.Run("cluster", func(t *testing.T) { checkCluster(t, user, controller) })
 	t.Run("machine", func(t *testing.T) { checkMachine(t, user, controller, lookalike) })
 	t.Run("template", func(t *testing.T) { checkTemplate(t, user) })
+	t.Run("tenant requests", func(t *testing.T) { checkRequests(t, admin, as("alice"), as("bob"), controller) })
 	t.Run("untrusted serving certificate fails closed", func(t *testing.T) {
 		checkCertificate(t, admin, user, options.ValidatingWebhooks[0].Name)
 	})

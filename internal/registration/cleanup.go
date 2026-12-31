@@ -18,8 +18,10 @@ package registration
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
@@ -27,6 +29,7 @@ import (
 	strict "sigs.k8s.io/json"
 
 	infrav1 "github.com/terraform-zstack-modules/cluster-api-provider-zstack/api/v1alpha1"
+	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/automation/attestation/wire"
 	c "github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/contracts"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/zstack"
 	"github.com/terraform-zstack-modules/cluster-api-provider-zstack/internal/cloud/zsvirt"
@@ -76,34 +79,78 @@ type reference struct {
 }
 
 type approval struct {
-	Ref                 reference `json:"ref"`
-	ValidUntil          time.Time `json:"validUntil"`
-	NodeUID             types.UID `json:"nodeUID"`
-	FullRead            bool      `json:"fullRead"`
-	AllowRemove         bool      `json:"allowRemove"`
-	AllowIsolate        bool      `json:"allowIsolate"`
-	Cancel              bool      `json:"cancel"`
-	MaintenanceApproved bool      `json:"maintenanceApproved"`
+	Assurance           CleanupAssurance `json:"assurance,omitzero"`
+	Ref                 reference        `json:"ref"`
+	ValidUntil          time.Time        `json:"validUntil"`
+	NodeUID             types.UID        `json:"nodeUID"`
+	FullRead            bool             `json:"fullRead"`
+	AllowRemove         bool             `json:"allowRemove"`
+	AllowIsolate        bool             `json:"allowIsolate"`
+	Cancel              bool             `json:"cancel"`
+	MaintenanceApproved bool             `json:"maintenanceApproved"`
 }
 
 type observation struct {
-	Ref                reference `json:"ref"`
-	ObservedAt         time.Time `json:"observedAt"`
-	ValidUntil         time.Time `json:"validUntil"`
-	NodeUID            types.UID `json:"nodeUID"`
-	Outcome            string    `json:"outcome"`
-	OriginalChannel    string    `json:"originalChannel"`
-	Protected          bool      `json:"protected"`
-	IsolationAccepted  bool      `json:"isolationAccepted"`
-	Isolated           bool      `json:"isolated"`
-	DeliveryStopped    bool      `json:"deliveryStopped"`
-	CredentialsInvalid bool      `json:"credentialsInvalid"`
-	StopStartVerified  bool      `json:"stopStartVerified"`
+	Assurance          CleanupAssurance `json:"assurance,omitzero"`
+	AuditID            string           `json:"auditID,omitempty"`
+	PlatformChannel    string           `json:"platformChannel,omitempty"`
+	Ref                reference        `json:"ref"`
+	ObservedAt         time.Time        `json:"observedAt"`
+	ValidUntil         time.Time        `json:"validUntil"`
+	NodeUID            types.UID        `json:"nodeUID"`
+	Outcome            string           `json:"outcome"`
+	OriginalChannel    string           `json:"originalChannel"`
+	Protected          bool             `json:"protected"`
+	IsolationAccepted  bool             `json:"isolationAccepted"`
+	Isolated           bool             `json:"isolated"`
+	DeliveryStopped    bool             `json:"deliveryStopped"`
+	CredentialsInvalid bool             `json:"credentialsInvalid"`
+	StopStartVerified  bool             `json:"stopStartVerified"`
 }
 
 type proof struct {
 	Grant approval
 	Guest observation
+}
+
+// CleanupFiles shares the v2 reader's exact wire format with the automatic
+// publisher. The authorization source and the collector remain independent.
+type CleanupFiles = proof
+type CleanupReference = reference
+
+// CleanupAssurance is present in both files to reject mixed generations.
+type CleanupAssurance struct {
+	Mode         string `json:"mode"`
+	BootID       string `json:"bootID"`
+	Revision     string `json:"revision"`
+	CollectionID string `json:"collectionID"`
+}
+
+type liveCleanup struct{}
+type ConfirmCleanup func(context.Context, CleanupFiles) bool
+
+// WithCleanupCheck requires the live management-side fence for this loan.
+// A mounted pair alone cannot prove it survived revocation or a new boot.
+func WithCleanupCheck(ctx context.Context, confirm ConfirmCleanup) context.Context {
+	return context.WithValue(ctx, liveCleanup{}, confirm)
+}
+
+func (p proof) checked(ctx context.Context) bool {
+	a, o := p.Grant, p.Guest
+	confirm, required := ctx.Value(liveCleanup{}).(ConfirmCleanup)
+	if a.Assurance == (CleanupAssurance{}) && o.Assurance == (CleanupAssurance{}) && o.AuditID == "" && o.PlatformChannel == "" {
+		return !required
+	}
+	return confirm != nil && p.paired() && confirm(ctx, p)
+}
+
+func (p proof) paired() bool {
+	a, o := p.Grant, p.Guest
+	x := a.Assurance
+	return x == o.Assurance && wire.ValidBoot(x.BootID) && strings.TrimSpace(x.Revision) != "" &&
+		(x.Mode == "RegisteredNode" || x.Mode == "PinnedNode" || x.Mode == "HostWitness") &&
+		uuid.MatchString(x.CollectionID) && uuid.MatchString(o.AuditID) && a.NodeUID != "" &&
+		(o.PlatformChannel == wire.Present || o.PlatformChannel == wire.Absent)
 }
 
 func decode(root *os.Root, path string, out any) bool {
@@ -120,6 +167,18 @@ func decode(root *os.Root, path string, out any) bool {
 }
 
 func (s Store) proof(ctx context.Context, d vm.Delivery) (proof, error) {
+	p, err := s.mounted(ctx, d)
+	if err != nil {
+		return proof{}, err
+	}
+	if !p.checked(ctx) || !time.Now().Before(p.Guest.ValidUntil) {
+		return proof{}, identity.ErrAccessDenied
+	}
+	return p, nil
+}
+
+// mounted only screens local inputs. It cannot authorize a platform action.
+func (s Store) mounted(ctx context.Context, d vm.Delivery) (proof, error) {
 	g, err := s.current(ctx)
 	m, ok := ctx.Value(machineKey{}).(machineClaim)
 	b := d.Create.Binding
@@ -141,6 +200,86 @@ func (s Store) proof(ctx context.Context, d vm.Delivery) (proof, error) {
 	return p, nil
 }
 
+type cleanupTurnKey struct{}
+
+type cleanupAdmission func(context.Context, func(context.Context) (string, error)) (string, error)
+
+type cleanupTurn struct {
+	store Store
+	enter cleanupAdmission
+}
+
+// WithCleanupTurn is only used after BindCleanup requires a live verifier.
+func (s Store) WithCleanupTurn(ctx context.Context, enter cleanupAdmission) context.Context {
+	if confirm, _ := ctx.Value(liveCleanup{}).(ConfirmCleanup); confirm == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, cleanupTurnKey{}, cleanupTurn{s, enter})
+}
+
+var ErrCleanupBusy = errors.New("CleanupTurnBusy")
+
+// RunRetirement takes the same site turn as RunCleanup before any tenant
+// session is acquired. It supplies no grant: the controller rechecks the
+// handoff or resumes a prior claim read-only within this turn.
+func RunRetirement(ctx context.Context, work func(context.Context) error) error {
+	turn, managed := ctx.Value(cleanupTurnKey{}).(cleanupTurn)
+	if !managed {
+		return work(ctx)
+	}
+	if turn.enter == nil || ctx.Err() != nil {
+		return ErrCleanupBusy
+	}
+	entered := false
+	_, err := turn.enter(ctx, func(owned context.Context) (string, error) {
+		if entered || owned.Err() != nil {
+			return "", ErrCleanupBusy
+		}
+		entered = true
+		return "", work(owned)
+	})
+	if !entered && err == nil {
+		return ErrCleanupBusy
+	}
+	return err
+}
+
+// RunCleanup keeps inspection and revocation in one admission. No pair is
+// cached: the channel must reopen and confirm live evidence on every check.
+func RunCleanup(ctx context.Context, uid, node types.UID, record vm.CreateRecord, work func(context.Context) string) (reason, deferredAudit string) {
+	turn, managed := ctx.Value(cleanupTurnKey{}).(cleanupTurn)
+	if !managed {
+		return work(ctx), ""
+	}
+	if turn.enter == nil || ctx.Err() != nil || uid == "" || record.State != vm.Claimed {
+		return vm.CleanupUnverified, ""
+	}
+	d := vm.Delivery{
+		Create: record.Intent.Operation, Version: record.Delivery,
+		ImageID: record.Parameters.ImageID, NetworkID: record.Parameters.NetworkID,
+	}
+	p, err := turn.store.mounted(ctx, d)
+	if err != nil || !p.paired() || p.Grant.Cancel || p.Grant.Ref.MachineInfrastructureUID != uid || p.Grant.NodeUID != node {
+		return vm.CleanupUnverified, ""
+	}
+	entered := false
+	reason, err = turn.enter(ctx, func(owned context.Context) (string, error) {
+		entered = true
+		return work(owned), nil
+	})
+	if err == ErrCleanupBusy && !entered && ctx.Err() == nil {
+		// A scheduled retry is not a new verification. Only identify the
+		// previously observed audit when both files are still live and unchanged.
+		if latest, e := turn.store.mounted(ctx, d); e == nil && latest == p && ctx.Err() == nil {
+			return vm.CleanupUnverified, p.Guest.AuditID
+		}
+	}
+	if err != nil {
+		return vm.CleanupUnverified, ""
+	}
+	return reason, ""
+}
+
 func (p proof) valid(g grant, m machineClaim, d vm.Delivery, now time.Time) bool {
 	a, o := p.Grant, p.Guest
 	ref := reference{Delivery: d, MachineInfrastructureUID: m.Target.InfrastructureUID, Account: g.AccountUUID, TagUUID: a.Ref.TagUUID, Access: g.Evidence.Access, Method: g.Evidence.CleanupMethod}
@@ -150,7 +289,7 @@ func (p proof) valid(g grant, m machineClaim, d vm.Delivery, now time.Time) bool
 		o.ValidUntil.Sub(o.ObservedAt) > 2*time.Minute || o.ValidUntil.After(a.ValidUntil) {
 		return false
 	}
-	if o.OriginalChannel == "Absent" && ref.Method == cleanupStopStart && (!a.MaintenanceApproved || !o.StopStartVerified) {
+	if o.OriginalChannel == wire.Absent && ref.Method == cleanupStopStart && (!a.MaintenanceApproved || !o.StopStartVerified) {
 		return false
 	}
 	return true
@@ -163,11 +302,13 @@ func (p proof) Read(_ context.Context, d vm.Delivery) (vm.CleanupEvidence, error
 		return none, identity.ErrAccessDenied
 	}
 	e := vm.CleanupEvidence{Delivery: d, Protected: o.Protected, NodeUID: o.NodeUID, DeliveryStopped: o.DeliveryStopped,
-		Isolated: o.Isolated, CredentialsInvalid: o.CredentialsInvalid}
+		Isolated: o.Isolated, CredentialsInvalid: o.CredentialsInvalid,
+		AwaitingStopStart: p.Grant.Ref == o.Ref && o.Ref.Method == cleanupStopStart && p.Grant.MaintenanceApproved &&
+			!p.Grant.Cancel && !o.StopStartVerified && o.PlatformChannel == wire.Absent && o.OriginalChannel == wire.Present}
 	switch o.OriginalChannel {
-	case "Present":
+	case wire.Present:
 		e.Guest = vm.CopyReadable
-	case "Absent":
+	case wire.Absent:
 		e.Guest = vm.CopyUnreadable
 	default:
 		return none, identity.ErrAccessDenied
@@ -178,7 +319,7 @@ func (p proof) Read(_ context.Context, d vm.Delivery) (vm.CleanupEvidence, error
 			return none, identity.ErrAccessDenied
 		}
 		e.Outcome = vm.BootstrapConsumed
-	case "Pending":
+	case wire.Pending:
 		e.Outcome = vm.BootstrapPending
 	case "Failed":
 		e.Outcome = vm.BootstrapFailed
@@ -233,7 +374,11 @@ func (ch channel) currentMachine(ctx context.Context, m machineClaim, p proof) b
 }
 
 func (ch channel) open(ctx context.Context, d vm.Delivery) (vm.CleanupChannel, error) {
-	p, err := ch.store.proof(ctx, d)
+	// Pin the mounted pair without issuing a live authorization here. Both
+	// adapters invoke Resolve before reading the guest or platform and again
+	// after the platform read, before applying any action. Each invocation
+	// independently verifies the live authority and the same mounted pair.
+	p, err := ch.store.mounted(ctx, d)
 	if err != nil {
 		return nil, err
 	}
@@ -253,14 +398,42 @@ func (ch channel) open(ctx context.Context, d vm.Delivery) (vm.CleanupChannel, e
 			ConnectionSecret: ctx.Value(claimKey{}).(grant).Credential, NodeUID: a.NodeUID, ValidUntil: latest.Guest.ValidUntil,
 			FullRead: a.FullRead, AllowRemove: a.AllowRemove, AllowIsolate: a.AllowIsolate, Cancel: a.Cancel}, nil
 	}}
+	var adapter vm.CleanupChannel
 	switch d.Create.Binding.Scope.Platform {
 	case c.Cloud:
-		return zstack.NewCleanup(ch.pool, controls), nil
+		adapter = zstack.NewCleanup(ch.pool, controls)
 	case c.ZSvirt:
-		return zsvirt.NewCleanup(ch.pool, controls), nil
+		adapter = zsvirt.NewCleanup(ch.pool, controls)
 	default:
 		return nil, identity.ErrAccessDenied
 	}
+	if p.Guest.PlatformChannel == "" {
+		return adapter, nil
+	}
+	return observedChannel{CleanupChannel: adapter, platform: p.Guest.PlatformChannel}, nil
+}
+
+// Never join an earlier guest observation with a changed platform readback.
+// Removal acknowledgements (including lost ones) require a fresh observation.
+type observedChannel struct {
+	vm.CleanupChannel
+	platform string
+}
+
+func (ch observedChannel) Inspect(ctx context.Context, d vm.Delivery) (vm.CleanupEvidence, error) {
+	e, err := ch.CleanupChannel.Inspect(ctx, d)
+	matches := ch.platform == wire.Present && e.Platform == vm.CopyReadable || ch.platform == wire.Absent && e.Platform == vm.CopyUnreadable
+	if err != nil || !matches {
+		return vm.CleanupEvidence{}, identity.ErrAccessDenied
+	}
+	return e, nil
+}
+
+func (ch observedChannel) Revoke(ctx context.Context, d vm.Delivery) error {
+	if ch.platform != wire.Present {
+		return identity.ErrAccessDenied
+	}
+	return ch.CleanupChannel.Revoke(ctx, d)
 }
 
 func (ch channel) Inspect(ctx context.Context, d vm.Delivery) (vm.CleanupEvidence, error) {
@@ -285,4 +458,20 @@ func (ch channel) Isolate(ctx context.Context, d vm.Delivery) error {
 		return err
 	}
 	return adapter.Isolate(ctx, d)
+}
+
+// BindCleanup attaches an additional live authorization check for managed
+// machines only. The legacy collector retains its original trust boundary.
+func (s Store) BindCleanup(ctx context.Context, confirm ConfirmCleanup) (context.Context, error) {
+	g, err := s.current(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if g.Evidence.LogScope != CAPZLogs {
+		return ctx, nil
+	}
+	if confirm == nil {
+		return nil, identity.ErrAccessDenied
+	}
+	return WithCleanupCheck(ctx, confirm), nil
 }

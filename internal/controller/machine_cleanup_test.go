@@ -115,7 +115,11 @@ var _ = Describe("Per-machine bootstrap removal", func() {
 		expectCleanup(h, vm.CleanupPending, metav1.ConditionFalse)
 		Expect(stub.removals).To(Equal(2))
 		stub.observed.Platform = vm.CopyUnreadable
-		stub.observed.Guest = vm.CopyUnknown
+		stub.observed.Guest, stub.observed.AwaitingStopStart = vm.CopyReadable, true
+		h.step()
+		expectCleanup(h, vm.CleanupPending, metav1.ConditionFalse)
+		Expect(stub.removals).To(Equal(2))
+		stub.observed.Guest, stub.observed.AwaitingStopStart = vm.CopyUnknown, false
 		h.step()
 		expectCleanup(h, vm.CleanupUnverified, metav1.ConditionUnknown)
 		stub.observed.Guest = vm.CopyUnreadable

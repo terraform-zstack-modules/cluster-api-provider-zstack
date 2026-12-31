@@ -386,3 +386,21 @@ func TestBindingConflictingObservation(t *testing.T) {
 	g.Expect(f.api.Status().Update(ctx, vm)).To(Succeed())
 	g.Expect(f.store.Read(ctx, f.target)).To(Equal(op))
 }
+
+func TestReadWorkerAtPreTerminate(t *testing.T) {
+	g, ctx := NewWithT(t), t.Context()
+	f := bindingSetup(t, contracts.Cloud)
+	op := f.ensure(t)
+	m := f.machine
+	m.Finalizers = []string{clusterv1.MachineFinalizer}
+	m.Annotations = map[string]string{RetirementHook: string(m.UID)}
+	g.Expect(f.api.Update(ctx, m)).To(Succeed())
+	g.Expect(f.store.CheckRetiringWorker(ctx, f.target, op)).To(HaveOccurred())
+	g.Expect(f.api.Delete(ctx, m)).To(Succeed())
+	g.Expect(f.store.CheckRetiringWorker(ctx, f.target, op)).To(Succeed())
+	g.Expect(f.store.WithCreateBinding(ctx, f.target, op, func(context.Context, contracts.Operation) error { t.Fatal("create dispatched"); return nil })).To(HaveOccurred())
+	g.Expect(f.api.Get(ctx, client.ObjectKeyFromObject(m), m)).To(Succeed())
+	delete(m.Annotations, RetirementHook)
+	g.Expect(f.api.Update(ctx, m)).To(Succeed())
+	g.Expect(f.store.CheckRetiringWorker(ctx, f.target, op)).To(HaveOccurred())
+}

@@ -83,7 +83,9 @@ func newClusterCase(policy infrav1.EndpointPolicy) *clusterCase {
 	srv := httptest.NewTLSServer(http.NotFoundHandler())
 	DeferCleanup(srv.Close)
 	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
-	secret := &corev1.Secret{ObjectMeta: testMeta(), Data: map[string][]byte{"credentials": []byte("synthetic"), "ca.crt": ca}}
+	secret := &corev1.Secret{ObjectMeta: testMeta(), Data: map[string][]byte{"credentials": []byte("synthetic")}}
+	trust := &corev1.Secret{ObjectMeta: testMeta(), Data: map[string][]byte{"ca.crt": ca}}
+	persist(trust)
 	persist(secret)
 	h.infra = &infrav1.ZStackCluster{ObjectMeta: testMeta(), Spec: clusterSpec(policy)}
 	h.infra.Spec.ConnectionSecret = secret.Name
@@ -107,7 +109,7 @@ func newClusterCase(policy infrav1.EndpointPolicy) *clusterCase {
 		result:   network.Result{ReservationID: "lease-id", Endpoint: clusterv1.APIEndpoint{Host: "192.0.2.44", Port: 6443}},
 	}
 	h.registration = identity.Registration{Tenant: "team", Scope: scope, Endpoint: srv.URL, Credential: client.ObjectKeyFromObject(secret),
-		CA: client.ObjectKeyFromObject(secret), VersionVerified: true}
+		CA: client.ObjectKeyFromObject(trust), VersionVerified: true}
 	authorize := func(context.Context, identity.Request) (identity.Registration, error) { return h.registration, nil }
 	pool, err := identity.NewPool(k8sClient, authorize, func(context.Context, identity.Registration, *http.Client, identity.Credentials) (identity.Session, error) {
 		h.session.logins++

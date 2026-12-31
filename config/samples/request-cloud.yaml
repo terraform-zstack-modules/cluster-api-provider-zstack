@@ -1,0 +1,11 @@
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: ZStackClusterRequest
+metadata:
+  namespace: team-a
+  name: demo-cloud
+spec:
+  identityRef: site-cloud
+  policyRef: team-a-cloud
+  kubernetesVersion: v1.37.4
+  controlPlaneReplicas: 1
+  workerReplicas: 2

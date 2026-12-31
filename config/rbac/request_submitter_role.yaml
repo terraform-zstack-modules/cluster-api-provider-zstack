@@ -1,0 +1,9 @@
+# Opt in with a RoleBinding in each authorized tenant namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: zstack-request-submitter
+rules:
+- apiGroups: ["infrastructure.cluster.x-k8s.io"]
+  resources: ["zstackclusterrequests"]
+  verbs: ["get", "create", "update", "patch", "delete"]

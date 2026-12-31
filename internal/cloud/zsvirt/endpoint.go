@@ -113,3 +113,46 @@ func (vm endpointVM) verifyNIC(networkID string, m EndpointMember) c.Reason {
 	}
 	return c.NoFailure
 }
+
+// ResolveMember accepts no candidate NIC or address. Discover one under the
+// authenticated session, then verify it again with the protected owner.
+func (s *session) ResolveMember(ctx context.Context, k network.Key, op c.Operation, receipt c.Receipt) (EndpointMember, c.Reason) {
+	var empty EndpointMember
+	b := op.Binding
+	if receipt.Outcome() != c.Completed || op.Check(s.scope, c.Create) != c.NoFailure || b.ClusterUID != k.ClusterUID || !validBinding(b) {
+		return empty, c.PermissionDenied
+	}
+	// As in QueryTask, asynchronous jobs are submitted with X-Job-UUID.
+	// A direct synchronous response carries no task ID.
+	if !validOperation(op) || (receipt.TaskID() != "" && receipt.TaskID() != op.ID) {
+		return empty, c.PermissionDenied
+	}
+	n, r := s.Network(ctx, k)
+	if r != c.NoFailure {
+		return empty, r
+	}
+	rows, r := query[endpointVM](ctx, s, vmPath, "uuid="+b.VMUUID)
+	if r != c.NoFailure {
+		return empty, r
+	}
+	if len(rows) != 1 || rows[0].UUID != b.VMUUID || rows[0].State != memberRunning {
+		return empty, c.Conflict
+	}
+	m := EndpointMember{Binding: b}
+	for _, nic := range rows[0].VMNics {
+		if nic.L3NetworkUUID != k.NetworkID {
+			continue
+		}
+		if m.NICID != "" || !uuid.MatchString(nic.UUID) || nic.State != "enable" || nic.VMInstanceUUID != b.VMUUID {
+			return empty, c.Conflict
+		}
+		m.NICID, m.Address = nic.UUID, nic.IP
+	}
+	if m.NICID == "" || !n.SupportsMember(k, m) {
+		return empty, c.Conflict
+	}
+	if r = s.VerifyMember(ctx, k, m, true); r != c.NoFailure {
+		return empty, r
+	}
+	return m, c.NoFailure
+}

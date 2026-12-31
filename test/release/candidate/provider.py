@@ -78,13 +78,13 @@ def components(objects, ns, image):
         require(len(items) == 3 and cleanup in items, "cleanup mount")
 
 
-def smoke(tmp, root, image):
-    repo, cni = root / REPO, root / CNI
+def smoke(tmp, root, image, version=VERSION):
+    repo, cni = root / REPO.parent / version, root / CNI
     legacy.materials(cni)
     cfg = tmp / "clusterctl.yaml"
     cfg.write_text(yaml.safe_dump({"providers": [{"name": "zstack", "type": "InfrastructureProvider",
                                                  "url": str(repo / "infrastructure-components.yaml")}]}))
-    provider = ["--config", cfg, "-i", "zstack:" + VERSION]
+    provider = ["--config", cfg, "-i", "zstack:" + version]
     for flags, ns in (([], legacy.DEFAULT), (["-n", "capz-system"], "capz-system")):
         docs = legacy.offline(tmp, "clusterctl", "generate", "provider", *provider, *flags)
         components(list(yaml.safe_load_all(docs)), ns, image)
@@ -103,16 +103,16 @@ def smoke(tmp, root, image):
         require(len(json.loads(items)["items"]) == count, "CNI object count")
 
 
-def check_manager(meta, help_text):
-    require(meta["version"] == VERSION and meta["tag"] == oci.REPO + ":" + VERSION and
+def check_manager(meta, help_text, version=VERSION):
+    require(meta["version"] == version and meta["tag"] == oci.REPO + ":" + version and
             meta["modules"].get("github.com/terraform-zstack-modules/zsphere-sdk-go") == "v1.2.0" and
             meta["modules"].get("github.com/zstackio/zstack-sdk-go-v2") == "v0.0.10" and
             all(flag in help_text.split() for flag in (b"-registration-file", b"-cleanup-dir")),
             "manager lacks dual-platform or cleanup support")
 
 
-def package(work, out, image, runtime):
-    repo = out / REPO
+def package(work, out, image, runtime, version=VERSION):
+    repo = out / REPO.parent / version
     repo.mkdir(parents=True)
     bundle.components(work, image)
     overlay = work / "config/candidate"
@@ -122,6 +122,8 @@ def package(work, out, image, runtime):
     legacy.metadata(ROOT)
     metadata = yaml.safe_load((ROOT / "metadata.yaml").read_bytes())
     metadata["releaseSeries"].append({"major": 0, "minor": 2, "contract": "v1beta2"})
+    if version == "v0.3.0":
+        metadata["releaseSeries"].append({"major": 0, "minor": 3, "contract": "v1beta2"})
     (repo / "metadata.yaml").write_text(yaml.safe_dump(metadata))
     for platform in PLATFORMS:
         (repo / f"cluster-template-{platform}.yaml").write_text(flavor(BASE.read_text(), platform))
@@ -135,23 +137,24 @@ def package(work, out, image, runtime):
         run("go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-pgo=off",
             "-ldflags=-s -w", "-o", out / dest, pkg)
         (out / dest).chmod(0o755)
-    smoke(work, out, image)
+    smoke(work, out, image, version)
 
 
-def build(work, runtime):
+def build(work, runtime, version=VERSION):
+    require(version in (VERSION, "v0.3.0"), "unsupported release series")
     require(digest(runtime) == legacy.RUNTIME, "unexpected runtime lock")
-    out = work / VERSION
+    out = work / version
     out.mkdir(parents=True)
     src = work / "source"
     src.mkdir()
-    image = oci.assemble(src, VERSION)
+    image = oci.assemble(src, version)
     drop = {"user": 65532, "group": 65532, "extra_groups": []} if os.geteuid() == 0 else {}
     check_manager(json.loads((src / oci.METADATA).read_bytes()),
-                  run("./manager", "--help", cwd=src, stderr=subprocess.STDOUT, env={}, timeout=20, **drop))
+                  run("./manager", "--help", cwd=src, stderr=subprocess.STDOUT, env={}, timeout=20, **drop), version)
     for name in (oci.ARCHIVE, oci.METADATA):
         shutil.copyfile(src / name, out / name)
     shutil.rmtree(src)
-    package(work, out, image, runtime)
+    package(work, out, image, runtime, version)
     (out / "SHA256SUMS").write_text(sums(inventory(out)))
     return out
 

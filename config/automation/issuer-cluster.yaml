@@ -1,0 +1,18 @@
+# Replace all three exact resource names for the enrolled site.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: capz-issuer-site-reader
+rules:
+- apiGroups: [""]
+  resources: ["namespaces"]
+  resourceNames: ["approved-tenant"]
+  verbs: ["get"]
+- apiGroups: ["infrastructure.cluster.x-k8s.io"]
+  resources: ["zstackclusteridentities"]
+  resourceNames: ["approved-identity"]
+  verbs: ["get"]
+- apiGroups: ["infrastructure.cluster.x-k8s.io"]
+  resources: ["zstackresourcepolicies"]
+  resourceNames: ["approved-policy"]
+  verbs: ["get"]

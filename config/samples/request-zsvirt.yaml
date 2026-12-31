@@ -1,0 +1,11 @@
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: ZStackClusterRequest
+metadata:
+  namespace: team-a
+  name: demo-zsvirt
+spec:
+  identityRef: site-zsvirt
+  policyRef: team-a-zsvirt
+  kubernetesVersion: v1.37.4
+  controlPlaneReplicas: 1
+  workerReplicas: 2

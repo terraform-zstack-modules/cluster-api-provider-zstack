@@ -62,6 +62,14 @@ func (s *recycleSession) RetireVM(ctx context.Context, op c.Operation) c.Receipt
 
 func startDeletion(submitted bool) (*machineCase, *recycleSession) {
 	GinkgoHelper()
+	if submitted {
+		return startDeletionWithState(vm.Claimed)
+	}
+	return startDeletionWithState(vm.Prepared)
+}
+
+func startDeletionWithState(state vm.CreateState) (*machineCase, *recycleSession) {
+	GinkgoHelper()
 	var cleanup []client.Object
 	// Run after normal helpers have checked their resources. A second
 	// finalizer keeps each deleting object observable through those checks.
@@ -76,15 +84,14 @@ func startDeletion(submitted bool) (*machineCase, *recycleSession) {
 	h := newMachineCase()
 	h.attach()
 	h.run()
-	if submitted {
+	if state == vm.Rejected {
+		h.cloud.reply = c.NewReceipt(c.Rejected, "", c.PermissionDenied)
+	}
+	if state != vm.Prepared {
 		persist(h.secret)
 	}
 	h.step()
-	if submitted {
-		h.cloud.before(vm.Claimed)
-	} else {
-		h.cloud.before(vm.Prepared)
-	}
+	h.cloud.before(state)
 	s := &recycleSession{clusterSession: h.session, target: c.RecycleTarget{Binding: h.cloud.operation.Binding, RootVolumeUUID: "root-a", ImageID: h.obj.Spec.ImageID, State: c.Present}}
 	var err error
 	h.r.Sessions, err = identity.NewPool(k8sClient, h.r.Authorize, func(context.Context, identity.Registration, *http.Client, identity.Credentials) (identity.Session, error) {
@@ -132,6 +139,13 @@ func expectRetirement(h *machineCase, reason string, held bool) {
 var _ = Describe("Machine retirement", func() {
 	It("cancels a durable pre-submission intent without a cloud session", func() {
 		h, s := startDeletion(false)
+		h.r.AuthorizeRetirement = nil
+		h.step()
+		expectRetirement(h, canceledCreate, false)
+		Expect(s.reads + s.writes).To(BeZero())
+	})
+	It("releases a persisted rejection after CAPI handoff without a retirement write", func() {
+		h, s := startDeletionWithState(vm.Rejected)
 		h.r.AuthorizeRetirement = nil
 		h.step()
 		expectRetirement(h, canceledCreate, false)
